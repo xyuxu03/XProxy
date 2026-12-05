@@ -305,12 +305,13 @@ mod tests {
             }
         );
 
-        // JSON argv lists are quoted for the shell that will run them.
-        // That shell is the platform's own (`/bin/sh` on Unix); a
-        // cross-platform re-quote needs a wire-level decision (the
-        // quoting platform cannot be known at parse time when the edge
-        // may run a different OS) and is intentionally left unchanged
-        // here.
+        // JSON argv lists keep the frozen POSIX quoting contract: every
+        // element is single-quoted for `/bin/sh -c`, regardless of which
+        // platform parses the request. Re-quoting for another shell
+        // (cmd.exe) cannot be decided at parse time — the executing
+        // edge's platform is a wire-level property — so this round
+        // leaves the frozen contract exactly as it is rather than
+        // silently changing its meaning.
         let argv = Command::from_json("exec", &serde_json::json!(["printf", "%s", "a b"])).unwrap();
         assert_eq!(
             argv,

@@ -14,8 +14,11 @@
 //!   never the shell alone:
 //!   - Unix: every exec child is spawned into its own process group and
 //!     killed via `kill(-pgid, SIGKILL)`;
-//!   - Windows: every exec child is assigned to a Job Object created
-//!     with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`; the job handle is
+//!   - Windows: every exec child is scoped into a Job Object created
+//!     with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` **before it runs a
+//!     single instruction** — the shell is spawned suspended, joined
+//!     into the job, and only then resumed, so a fast-exiting shell can
+//!     never leave grandchildren outside the job. The job handle is
 //!     owned by [`Child`] and lives exactly as long as it, and
 //!     termination uses `TerminateJobObject`;
 //! * reaping after a kill is strictly time-boxed (never an unbounded
@@ -25,9 +28,10 @@
 //!   backgrounded: the Windows job does this implicitly when its handle
 //!   is released, and the Unix process group is swept explicitly.
 //!
-//! Degradations are logged, never silent: if a Windows child could not
-//! be joined into its job (it exited before the assignment), the kill
-//! paths fall back to the direct child and say so.
+//! Windows spawn failures are total: if the job, the join or the resume
+//! step fails, the (suspended, never-run or job-contained) child is
+//! killed and the error surfaces — a successfully spawned [`Child`]
+//! always carries its job.
 
 use std::io;
 use std::process::ExitStatus;
@@ -171,6 +175,97 @@ mod job {
             unsafe { CloseHandle(self.0) };
         }
     }
+
+    // SAFETY: a kernel HANDLE is a plain, value-typed reference to a
+    // kernel object (no thread affinity); every operation used here
+    // (assign/terminate/close) is safe from any thread, and the handle
+    // is owned (single-close enforced by Drop) — the same reasoning the
+    // `windows` crate uses for its own handle wrappers. [`Child`] moves
+    // into tokio tasks (`exec` pumps), so the exec plumbing requires it.
+    unsafe impl Send for JobHandle {}
+    // SAFETY: see above — the handle itself is never mutated in place
+    // behind a shared reference.
+    unsafe impl Sync for JobHandle {}
+}
+
+// ---------------------------------------------------------------------------
+// Windows spawn scaffolding: scope the child before it runs
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+/// Resume the suspended, freshly spawned child `pid`.
+///
+/// Every thread owned by the pid is resumed (a `CREATE_SUSPENDED` child
+/// has exactly one at this point — its initial thread, which cannot
+/// have created more while suspended). The ToolHelp snapshot cannot
+/// publish the initial thread before `CreateProcessW` returns, so the
+/// enumeration is deterministic, not a poll.
+fn resume_suspended_child(pid: Option<u32>) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    let Some(pid) = pid else {
+        return Err(io::Error::other("the suspended child has no pid"));
+    };
+
+    // SAFETY: plain snapshot enumeration; the snapshot handle is owned
+    // here and closed on every return path below.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: an all-zeroed THREADENTRY32 with `dwSize` set is the
+    // required initialization shape of the enumeration API.
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+    let mut threads = Vec::new();
+    // SAFETY: `entry` is initialized as required; the snapshot handle is
+    // owned by this scope.
+    let mut more = unsafe { Thread32First(snapshot, &mut entry) };
+    while more != 0 {
+        if entry.th32OwnerProcessID == pid {
+            threads.push(entry.th32ThreadID);
+        }
+        more = unsafe { Thread32Next(snapshot, &mut entry) };
+    }
+    // SAFETY: snapshot handle owned here, closed exactly once.
+    unsafe { CloseHandle(snapshot) };
+
+    if threads.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the suspended child exposes no thread to resume",
+        ));
+    }
+    for tid in threads {
+        // SAFETY: a plain, non-inheritable open of our own child's
+        // thread with the minimal access needed for ResumeThread; the
+        // returned handle is owned and closed below.
+        let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, tid) };
+        if thread.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the thread handle was just opened and is owned here.
+        let resumed = unsafe { ResumeThread(thread) };
+        // SAFETY: owned handle, closed exactly once before returning.
+        unsafe { CloseHandle(thread) };
+        if resumed == u32::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        if resumed == 0 {
+            // CREATE_SUSPENDED starts the initial thread with suspend
+            // count 1; a 0 here means something else resumed it first or
+            // the creation flags were tampered with — the scoping
+            // argument would no longer hold, so refuse it.
+            return Err(io::Error::other(
+                "the child was not suspended when it should have been",
+            ));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -185,9 +280,10 @@ pub struct Child {
     /// child its own group leader, so the pgid equals the original pid.
     #[cfg(unix)]
     pgid: Option<i32>,
-    /// The job containing the child and everything it spawns. `None`
-    /// only in the logged degraded case where the child could not be
-    /// joined (it exited before the assignment).
+    /// The job scoping the child and everything it spawns. Present for
+    /// every successfully spawned child; `None` means the job was
+    /// already released after the tree died (reaped kill or completed
+    /// sweep) — never a degraded state.
     #[cfg(windows)]
     job: Option<job::JobHandle>,
 }
@@ -196,10 +292,15 @@ impl Child {
     /// Spawn `command` as a tree-scoped child, attaching whatever the
     /// platform needs for whole-tree termination.
     ///
-    /// The Unix process group is configured by [`shell_command`] before
-    /// the spawn; the Windows job is created here (first, so a job
-    /// failure never leaves a child behind) and the child is joined
-    /// into it immediately.
+    /// * Unix: the process group is configured by [`shell_command`]
+    ///   before the spawn; no post-spawn step exists to race.
+    /// * Windows: the job is created first (so a job failure never
+    ///   leaves a child behind), the child is spawned suspended, joined
+    ///   into the job, and only then resumed. The suspended child has
+    ///   not run a single instruction when it joins the job, so a
+    ///   fast-exiting shell cannot leave grandchildren outside it; any
+    ///   failure on the path kills the never-run child and surfaces the
+    ///   error — a successful [`Child`] is never without its job.
     pub fn spawn(mut command: process::Command) -> io::Result<Self> {
         #[cfg(unix)]
         {
@@ -209,42 +310,47 @@ impl Child {
         }
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt as _;
+
+            // Suspend-at-spawn is the scoping primitive: the initial
+            // thread exists but has not run, so the join below cannot
+            // race with a fast exit or with any process the snippet
+            // would spawn.
+            command
+                .as_std_mut()
+                .creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+
             let job = job::JobHandle::new_kill_on_close()?;
-            let mut inner = command.spawn()?;
-            let handle = match inner.raw_handle() {
-                Some(handle) => handle,
-                None => {
-                    // Nothing may linger behind a failed setup: the child
-                    // already exists, so kill it before surfacing the error.
-                    let _ = inner.start_kill();
-                    return Err(io::Error::new(
-                        io::ErrorKind::Other,
-                        "the exec shell exited before its job handle could be taken",
-                    ));
-                }
+            let inner = command.spawn()?;
+            // Failed setup behind an existing child must not leak it:
+            // the child is suspended here, so killing it can never
+            // leave orphaned grandchildren (there are none).
+            let fail_spawn = |mut inner: process::Child, error| {
+                let _ = inner.start_kill();
+                error
             };
-            match job.assign(handle) {
-                Ok(()) => Ok(Self {
+            let Some(handle) = inner.raw_handle() else {
+                return Err(fail_spawn(
                     inner,
-                    job: Some(job),
-                }),
-                Err(error) if inner.try_wait().ok().flatten().is_some() => {
-                    // A fast-exiting shell can beat the join (inherent
-                    // spawn-then-assign race): the tree is just the shell
-                    // and it is already gone. Degrade honestly.
-                    tracing::warn!(
-                        error = %error,
-                        "exec shell exited before it could join its job object"
-                    );
-                    Ok(Self { inner, job: None })
-                }
-                Err(error) => {
-                    // A live child that cannot be joined must not run
-                    // unscoped: kill it and surface the failure.
-                    let _ = inner.start_kill();
-                    Err(error)
-                }
+                    io::Error::other("the suspended child carries no process handle"),
+                ));
+            };
+            if let Err(error) = job.assign(handle) {
+                // The suspended child may already have been terminated
+                // out from under the handle; either way nothing has
+                // run, so the kill below is complete cleanup.
+                return Err(fail_spawn(inner, error));
             }
+            if let Err(error) = resume_suspended_child(inner.id()) {
+                // Resume failed: the child is (still) suspended or
+                // freshly resumed, but in both cases it was job-scoped
+                // before this point, and the kill below is total.
+                return Err(fail_spawn(inner, error));
+            }
+            Ok(Self {
+                inner,
+                job: Some(job),
+            })
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -347,9 +453,14 @@ impl Child {
                     }
                 }
                 None => {
-                    tracing::warn!(
+                    // The job was already released, which only happens
+                    // after the tree was confirmed dead (bounded reap or
+                    // completed sweep) — there is nothing to terminate.
+                    // The direct kill is a defensive no-op for a shell
+                    // that somehow outlived its confirmed death.
+                    tracing::debug!(
                         why,
-                        "job-less child (degraded spawn): falling back to killing the shell only"
+                        "job already released; tree confirmed dead, re-sending a direct kill"
                     );
                     let _ = self.inner.start_kill();
                 }
@@ -403,6 +514,46 @@ mod tests {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped());
         Child::spawn(command).expect("spawn tree-scoped shell")
+    }
+
+    /// The exec pumps move [`Child`] into `tokio::spawn` tasks, so it must
+    /// be `Send` + `Sync` on every platform (the Windows job hides a raw
+    /// HANDLE, whose wrapper declares this explicitly).
+    #[test]
+    fn child_is_send_and_sync_for_exec_pump_tasks() {
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+        assert_send::<Child>();
+        assert_sync::<Child>();
+    }
+
+    /// Windows regression for the former spawn-then-assign race: the
+    /// child is scoped into its job **before it runs** (suspend → join →
+    /// resume), so a fast-exiting shell must never intermittently take a
+    /// jobless path. Every spawn must succeed and carry its job, no
+    /// matter how quickly the command exits.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fast_exiting_shells_are_job_scoped() {
+        for round in 0..64 {
+            let mut child = if round % 2 == 0 {
+                spawn("exit 0")
+            } else {
+                spawn("echo fast")
+            };
+            assert!(
+                child.job.is_some(),
+                "round {round}: every spawn must carry its job (no jobless path)"
+            );
+            let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+                .await
+                .expect("the fast child settles")
+                .expect("wait stays alive");
+            assert!(
+                status.success(),
+                "round {round}: the command itself failed: {status}"
+            );
+        }
     }
 
     /// Unix: a killed exec session must take its whole process group
