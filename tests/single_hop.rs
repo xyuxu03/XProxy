@@ -63,7 +63,7 @@ async fn single_hop_socks5_reaches_http_target() {
             "1",
             "--wait-timeout",
             "10s",
-            "--node",
+            "--edge",
             "1",
             "--socks",
             &socks,

@@ -131,10 +131,12 @@ xproxy version
   rejected with exit 2 before any listener or dial is opened; non-whitespace
   passwords are preserved byte-for-byte.
 - Hub control flags: `-c/--command`, `--script`, `--json`, `--stay`,
-  `--no-banner`, `--wait`, `--wait-timeout`, `--node`, `--socks`,
+  `--no-banner`, `--wait`, `--wait-timeout`, `--edge`, `--socks`,
   `--forward-local`, `--forward-remote`, `--transport`, and `--tls-*`.
 - `--listen`/`--connect` are mutually exclusive; so are `-c`/`--script`.
-- `--socks`, `--forward-local` and `--forward-remote` require `--node`.
+- `--socks`, `--forward-local` and `--forward-remote` require `--edge` (the
+  selected online edge; hub and edge are roles, the number is a topology
+  selection).
   Long-lived tunnels (`proxy socks`, `forward local`, `forward remote`, `bind`,
   `ssh`) require `--stay` in batch mode.
 - `xproxy ctl port-reuse` dials `--rhost:--rport`, writes `rkon` or `rkoff`,
@@ -159,13 +161,14 @@ the CLI.
 
 ## Control grammar and JSONL
 
-The v3 grammar has no aliases:
+`topo` is canonical; `topology` remains an accepted alias. Nested commands keep
+both words.
 
 | Command | Notes |
 |---|---|
-| `topology` | Sync and display the tree. |
-| `wait [count] [timeout_seconds]` | Wait for connected nodes. |
-| `enter <id\|number\|label>` / `leave` | Select a node / return to hub. |
+| `topo` (alias `topology`) | Sync and display the tree. |
+| `wait [count] [timeout_seconds]` | Automation readiness barrier for connected edges; interactive use can skip it. |
+| `enter <id\|number\|label>` / `leave` | Select an edge / return to hub. |
 | `show` / `label [--clear \| <label>]` | Inspect or label the selection. |
 | `bind <port>` / `dial <ip> <port>` | Add a hub listener / dial an edge listener. |
 | `ssh <user@host:port> <dport> key:path` | SSH `-W` tunnel. |
@@ -181,29 +184,30 @@ The v3 grammar has no aliases:
 byte-counted completion receipt; `file pull` returns `{"bytes":N}`. Checksums
 are verified by the E2E tests, not embedded in the control result.
 
-`exec` is not an interactive shell. Text and JSON string/object forms preserve
-the shell snippet; JSON arrays are argv lists quoted for `/bin/sh`. Result data
-contains `output`, `exit_code`, `signal`, `status`, and `human`; nonzero exits
-are completed command results, not fake successes.
+`exec` is not an interactive remote shell. Text and JSON string/object forms
+preserve the shell snippet; JSON arrays are argv lists quoted for `/bin/sh`.
+Result data contains `output`, `exit_code`, `signal`, `status`, and `human`;
+nonzero exits are completed command results, not fake successes. The TTY
+frontend is a local control shell, not a remote PTY.
 
 JSONL uses one object per line with `v=1`:
 
 ```json
 {"v":1,"type":"event","event":"hello","data":{"version":"3.0.0","protocol":1}}
 {"v":1,"type":"event","event":"ready","data":{"listen":"127.0.0.1:1080"}}
-{"v":1,"type":"event","event":"node.online","data":{"node":1,"id":"<peer-id>","label":"edge@example"}}
-{"v":1,"type":"event","event":"node.offline","data":{"node":1,"id":"<peer-id>"}}
+{"v":1,"type":"event","event":"edge.online","data":{"edge":1,"id":"<peer-id>","label":"edge@example"}}
+{"v":1,"type":"event","event":"edge.offline","data":{"edge":1,"id":"<peer-id>"}}
 {"v":1,"type":"event","event":"topology","data":{"epoch":5}}
 {"v":1,"type":"event","event":"tunnel.ready","data":{"tunnel_id":"t1","kind":"socks","detail":"socks5 127.0.0.1:1080"}}
 {"v":1,"type":"event","event":"tunnel.closed","data":{"tunnel_id":"t1","reason":"closed by operator"}}
 {"v":1,"id":"a1","type":"request","cmd":"proxy socks","args":{"listen":"127.0.0.1:1080"}}
 {"v":1,"id":"a1","type":"result","cmd":"proxy socks","ok":true,"data":{"tunnel_id":"t1","listen":"127.0.0.1:1080","detail":"socks5 127.0.0.1:1080"}}
-{"v":1,"id":"a2","type":"result","cmd":"enter","ok":false,"error":{"code":"unknown_node","message":"unknown node \"9\".","retryable":false,"hint":"run `topology` first."}}
+{"v":1,"id":"a2","type":"result","cmd":"enter","ok":false,"error":{"code":"unknown_edge","message":"unknown edge \"9\".","retryable":false,"hint":"run `topo` first."}}
 ```
 
 With `--json`, stdout is JSONL only and human output goes to stderr. Startup
 emits `hello`; listener readiness emits `event:ready`. Runtime events include
-node online/offline, topology epoch changes, and tunnel ready/closed changes.
+edge online/offline, topology epoch changes, and tunnel ready/closed changes.
 
 ### Exit codes
 
@@ -236,7 +240,7 @@ node online/offline, topology epoch changes, and tunnel ready/closed changes.
   bounded channels and explicit cancellation. Every request/response carries a
   correlation id and every wait has a timeout.
 - Reconnects trigger a topology resync (`Sync.epoch`); a dropped link prunes
-  the node and destroys its sessions. Restarting an edge with the same stable
+  the edge subtree and destroys its sessions. Restarting an edge with the same stable
   label recovers label-pinned SOCKS/forward-local selection and re-arms
   forward-remote listeners; in-flight application streams are not migrated.
 
@@ -246,7 +250,7 @@ node online/offline, topology epoch changes, and tunnel ready/closed changes.
 cargo build
 ./target/debug/xproxy edge --listen 0.0.0.0:9999 --passwd test123
 ./target/debug/xproxy hub --connect 127.0.0.1:9999 --passwd test123 \
-  --wait 1 --node 1 --socks 11080 --stay --json
+  --wait 1 --edge 1 --socks 11080 --stay --json
 curl --socks5-hostname 127.0.0.1:11080 http://10.0.0.5/
 
 ./target/debug/xproxy ctl port-reuse start --rhost 192.168.204.135 --rport 80

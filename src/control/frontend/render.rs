@@ -63,20 +63,20 @@ pub fn render_human(cmd: &str, data: &Value) -> String {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
-        "topology" => render_topology(data),
+        "topo" | "topology" => render_topology(data),
         "wait" => format!(
-            "connected: {} node(s)",
+            "connected: {} edge(s)",
             data.get("count").map(Value::to_string).unwrap_or_default()
         ),
-        "enter" => match (data.get("node"), data.get("id").and_then(Value::as_str)) {
-            (Some(node), Some(id)) => format!("selected node {node} ({id})"),
-            (Some(node), None) => format!("selected node {node}"),
-            _ => "selected node".to_string(),
+        "enter" => match (data.get("number"), data.get("id").and_then(Value::as_str)) {
+            (Some(number), Some(id)) => format!("selected edge {number} ({id})"),
+            (Some(number), None) => format!("selected edge {number}"),
+            _ => "selected edge".to_string(),
         },
         "leave" => "hub context".to_string(),
         "show" => format!(
-            "node: {}\nlabel: {}",
-            data.get("node").map(Value::to_string).unwrap_or_default(),
+            "edge: {}\nlabel: {}",
+            data.get("number").map(Value::to_string).unwrap_or_default(),
             data.get("description")
                 .or_else(|| data.get("label"))
                 .and_then(Value::as_str)
@@ -187,22 +187,33 @@ fn render_topology(data: &Value) -> String {
         out.push_str(root);
         out.push('\n');
     }
-    if let Some(nodes) = data.get("nodes").and_then(Value::as_array) {
-        out.push_str(&format!("{} node(s)\n", nodes.len()));
-        for node in nodes {
-            let number = node.get("number").map(Value::to_string).unwrap_or_default();
-            let id = node.get("id").and_then(Value::as_str).unwrap_or_default();
-            let online = node
+    if let Some(entries) = data.get("entries").and_then(Value::as_array) {
+        let edge_count = entries
+            .iter()
+            .filter(|entry| entry.get("role").and_then(Value::as_str) != Some("hub"))
+            .count();
+        out.push_str(&format!("{edge_count} edge(s)\n"));
+        for entry in entries {
+            let number = entry
+                .get("number")
+                .map(Value::to_string)
+                .unwrap_or_default();
+            let id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
+            let role = entry
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let online = entry
                 .get("online")
                 .and_then(Value::as_bool)
-                .or_else(|| node.get("direct").and_then(Value::as_bool))
+                .or_else(|| entry.get("direct").and_then(Value::as_bool))
                 .unwrap_or(false);
-            let description = node
+            let description = entry
                 .get("description")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             out.push_str(&format!(
-                "  {}  {id}  {}{}\n",
+                "  {}  {id}  {role}  {}{}\n",
                 number,
                 if online { "online" } else { "offline" },
                 if description.is_empty() {
@@ -253,5 +264,31 @@ mod tests {
         );
         let data = serde_json::json!({"output": "command output"});
         assert_eq!(render_human("exec", &data), "command output");
+    }
+
+    #[test]
+    fn human_rendering_reads_topology_entries_and_roles() {
+        let data = serde_json::json!({
+            "root": "root",
+            "entries": [
+                {"number": 0, "id": "root", "role": "hub", "direct": true},
+                {"number": 1, "id": "peer-1", "role": "edge", "online": true, "description": "prod"}
+            ]
+        });
+        let text = render_human("topo", &data);
+        assert!(text.contains("1 edge(s)"));
+        assert!(text.contains("hub"));
+        assert!(text.contains("edge"));
+        assert!(text.contains("peer-1"));
+    }
+
+    #[test]
+    fn human_rendering_uses_edge_language_for_selection() {
+        let entered = serde_json::json!({"number": 2, "id": "peer-2"});
+        assert_eq!(render_human("enter", &entered), "selected edge 2 (peer-2)");
+        let shown = serde_json::json!({"number": 2, "label": "prod"});
+        assert_eq!(render_human("show", &shown), "edge: 2\nlabel: prod");
+        let waited = serde_json::json!({"count": 3, "edges": [1, 2, 3]});
+        assert_eq!(render_human("wait", &waited), "connected: 3 edge(s)");
     }
 }

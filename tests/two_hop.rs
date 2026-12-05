@@ -77,7 +77,7 @@ async fn read_online_for_label(
 ) -> Result<Value, String> {
     loop {
         let value = read_json_line(reader).await?;
-        if value["type"] != "event" || value["event"] != "node.online" {
+        if value["type"] != "event" || value["event"] != "edge.online" {
             continue;
         }
         if value["data"]["label"] != label {
@@ -251,9 +251,9 @@ impl TwoHop {
             if topology["ok"] != true {
                 return Err(format!("topology failed: {topology}"));
             }
-            let nodes = topology["data"]["nodes"]
+            let nodes = topology["data"]["entries"]
                 .as_array()
-                .ok_or_else(|| format!("topology missing nodes: {topology}"))?;
+                .ok_or_else(|| format!("topology missing entries: {topology}"))?;
             let edge1_node = nodes
                 .iter()
                 .find(|node| node["label"] == edge1_label.as_str())
@@ -269,7 +269,7 @@ impl TwoHop {
                 return Err(format!("edge2 is not a child of edge1: {topology}"));
             }
             if edge2_node["number"] == edge1_node["number"] {
-                return Err(format!("edge1 and edge2 share a node number: {topology}"));
+                return Err(format!("edge1 and edge2 share an edge number: {topology}"));
             }
             if edge1_node["direct"] != true || edge2_node["direct"] != false {
                 return Err(format!("edge depths are wrong: {topology}"));
@@ -277,7 +277,7 @@ impl TwoHop {
 
             send_request(
                 &mut hub_stdin,
-                json!({"v":1,"id":"e1","type":"request","cmd":"enter","args":{"node": edge2_label.as_str()}}),
+                json!({"v":1,"id":"e1","type":"request","cmd":"enter","args":{"edge": edge2_label.as_str()}}),
             )
             .await?;
             let enter = within(read_result(&mut reader, "e1")).await?;
@@ -289,13 +289,13 @@ impl TwoHop {
                 || enter["data"]["label"] != edge2_label.as_str()
             {
                 return Err(format!(
-                    "selected node is not the deep edge2: enter={enter} topology={topology}"
+                    "selected edge is not the deep edge2: enter={enter} topology={topology}"
                 ));
             }
 
             let number = edge2_node["number"]
                 .as_u64()
-                .ok_or_else(|| format!("edge2 has no node number: {topology}"))?;
+                .ok_or_else(|| format!("edge2 has no edge number: {topology}"))?;
             let id = edge2_node["id"]
                 .as_str()
                 .ok_or_else(|| format!("edge2 has no peer id: {topology}"))?
@@ -614,7 +614,7 @@ async fn two_hop_forward_remote_reaches_http_target_via_deep_edge() {
             .as_array()
             .and_then(|list| list.iter().find(|tunnel| tunnel["id"] == tunnel_id))
             .ok_or_else(|| format!("forward remote tunnel missing from list: {tunnels}"))?;
-        if tunnel["node"].as_u64() != Some(deep_number) {
+        if tunnel["edge"].as_u64() != Some(deep_number) {
             return Err(format!(
                 "forward remote is not pinned to deep edge2 ({}): {tunnels}",
                 deep_number
@@ -690,7 +690,7 @@ async fn two_hop_forward_local_reaches_http_target_via_deep_edge() {
             .as_array()
             .and_then(|list| list.iter().find(|tunnel| tunnel["id"] == tunnel_id))
             .ok_or_else(|| format!("forward local tunnel missing from list: {tunnels}"))?;
-        if tunnel["node"].as_u64() != Some(deep_number) {
+        if tunnel["edge"].as_u64() != Some(deep_number) {
             return Err(format!(
                 "forward local is not pinned to deep edge2 ({}): {tunnels}",
                 deep_number
@@ -840,9 +840,9 @@ async fn two_hop_forward_remote_recovers_after_deep_edge_restart() {
             .as_str()
             .ok_or_else(|| format!("online event missing id: {online}"))?
             .to_string();
-        let new_number = online["data"]["node"]
+        let new_number = online["data"]["edge"]
             .as_u64()
-            .ok_or_else(|| format!("online event missing node number: {online}"))?;
+            .ok_or_else(|| format!("online event missing edge number: {online}"))?;
 
         h.send(json!({"v":1,"id":"t1","type":"request","cmd":"topology"}))
             .await?;
@@ -850,10 +850,10 @@ async fn two_hop_forward_remote_recovers_after_deep_edge_restart() {
         if topology["ok"] != true {
             return Err(format!("topology failed after restart: {topology}"));
         }
-        let node = topology["data"]["nodes"]
+        let node = topology["data"]["entries"]
             .as_array()
-            .and_then(|nodes| {
-                nodes.iter().find(|node| {
+            .and_then(|entries| {
+                entries.iter().find(|node| {
                     node["id"] == new_id.as_str() && node["label"] == edge2_label.as_str()
                 })
             })
@@ -883,7 +883,7 @@ async fn two_hop_forward_remote_recovers_after_deep_edge_restart() {
                     ));
                 }
                 if tunnel["recovering"] == false {
-                    if tunnel["node"].as_u64() != Some(new_number) {
+                    if tunnel["edge"].as_u64() != Some(new_number) {
                         return Err(format!(
                             "recovered tunnel is not pinned to the restarted deep edge: {tunnels}"
                         ));

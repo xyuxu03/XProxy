@@ -28,17 +28,53 @@ Release artifacts are static Linux musl binaries for `x86_64`, `aarch64`, and
 `armv7` (`musleabihf`). The release profile uses `lto=fat`,
 `codegen-units=1`, `panic=abort`, and `strip=symbols`.
 
+## Core concepts
+
+- **hub**: the control root. It runs the interactive/JSONL control plane,
+  maintains the online topology, and exposes local listeners such as SOCKS5,
+  `forward local`, and `bind`. It reaches the target network through the
+  selected edge.
+- **edge**: a node on the target side. It connects up to the hub or a parent
+  edge (or the parent dials it) and performs dialing, `forward remote`
+  listening, `exec`, and file transfer. Multiple edges chain together to form
+  a tree.
+- **edge number**: every edge has a stable topology number; `--edge 1` selects
+  the first online edge, `--edge 2` selects a deeper edge. Multi-hop simply
+  adds another edge-to-edge link, with no third "node" role.
+- **Link direction**: `edge --listen` + `hub --connect` means the hub dials the
+  edge; `hub --listen` + `edge --connect` means the edge dials the hub. This
+  only decides who initiates TCP; it does not change the hub/edge roles.
+
 ## Quick start
 
 The hub and every edge on a link must use the same `--passwd`.
+
+### Interactive (human)
 
 ```bash
 # Terminal 1: the edge listens for the hub.
 xproxy edge --listen 0.0.0.0:9999 --passwd 'ChangeMe!'
 
-# Terminal 2: the hub connects, waits for the edge, selects it and starts SOCKS5.
+# Terminal 2: the hub connects and enters the TTY control plane.
+xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!'
+```
+
+Select the edge in the hub TTY:
+
+```text
+topo
+enter 1
+proxy socks 11080
+```
+
+### One-shot / automation
+
+`--wait` is a readiness barrier for `-c`/`--script`, JSONL, and CI; interactive
+use can omit it.
+
+```bash
 xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
-  --wait 1 --node 1 --socks 11080 --stay
+  --wait 1 --edge 1 --socks 11080 --stay
 ```
 
 Test it:
@@ -83,15 +119,16 @@ xproxy version
 | `--json` | Write JSONL on stdout; human output goes to stderr. |
 | `--stay` | Keep listeners open after a batch finishes. |
 | `--no-banner` | Disable the interactive banner. |
-| `--wait N` | Wait for at least N online nodes, including deeper hops (shorthand `wait N`). |
+| `--wait N` | Automation/batch readiness barrier: wait for at least N online edges, including deeper hops (shorthand `wait N`). Interactive use can omit it. |
 | `--wait-timeout 30s` | Timeout for `--wait`, minimum 1s, default 30s. |
-| `--node id\|number\|label` | Select a node (shorthand `topology; enter`). |
-| `--socks port` | Start SOCKS5 for `--node` (shorthand `proxy socks`). |
-| `--forward-local rhost:rport:lport` | Add a hub listener for `--node` (repeatable). |
-| `--forward-remote lhost:lport:rport` | Add an edge listener for `--node` (repeatable). |
+| `--edge id\|number\|label` | Select an online edge (shorthand `topo; enter`). |
+| `--socks port` | Start SOCKS5 through the selected edge (shorthand `proxy socks`). |
+| `--forward-local rhost:rport:lport` | Local forward: the hub listens on `lport` and dials `rhost:rport` through the selected edge (repeatable). |
+| `--forward-remote lhost:lport:rport` | Remote forward: the selected edge listens on `rport` and dials back to `lhost:lport` through the hub (repeatable). |
 
 `--listen` and `--connect` are mutually exclusive; so are `-c` and `--script`.
-`--socks`, `--forward-local`, and `--forward-remote` require `--node`.
+`--socks`, `--forward-local`, and `--forward-remote` first require `--edge` to
+select an online edge.
 Long-lived tunnels (`proxy socks`, `forward local`, `forward remote`, `bind`,
 `ssh`) require `--stay` in batch mode and otherwise return a usage error.
 
@@ -136,11 +173,11 @@ xproxy edge --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
 | Command | Description |
 |---|---|
 | `help` / `exit` | Show help / exit. |
-| `topology` | Synchronize and display the tree. |
-| `wait [count] [timeout_seconds]` | Wait for at least count nodes. |
-| `enter <id\|number\|label>` | Select a node; use `leave` to return to the hub. |
+| `topo` (alias `topology`) | Synchronize and display the tree. |
+| `wait [count] [timeout_seconds]` | Wait for at least count online edges. |
+| `enter <id\|number\|label>` | Select an edge; use `leave` to return to the hub. |
 | `leave` | Return to the hub context. |
-| `show` | Show the selected node number and label. |
+| `show` | Show the selected edge number and label. |
 | `label [--clear \| <label>]` | Show, set, or clear the label. |
 | `bind <port>` | Add a hub listener for incoming edges. |
 | `dial <ip> <port>` | Dial an edge listener from the hub. |
@@ -165,7 +202,7 @@ code is a completed command result, not a fake success.
 embed a SHA-256 checksum; the E2E tests verify source and destination files
 independently.
 
-A dropped link prunes the node subtree and destroys related sessions, then
+A dropped link prunes the edge subtree and destroys related sessions, then
 triggers topology resync. Restarting an edge with the same stable label recovers
 label-pinned SOCKS/forward-local selection and re-arms forward-remote listeners;
 in-flight application streams are not migrated transparently.
@@ -174,11 +211,11 @@ in-flight application streams are not migrated transparently.
 
 ```bash
 xproxy hub --listen 0.0.0.0:9999 --passwd 'ChangeMe!' \
-  -c 'wait 1 30; topology; enter 1; proxy socks 1080' --stay --json
+  -c 'wait 1 30; topo; enter 1; proxy socks 1080' --stay --json
 ```
 
 - Startup emits a `hello` event; listeners emit `ready`.
-- Runtime events include `node.online`, `node.offline`, `topology`,
+- Runtime events include `edge.online`, `edge.offline`, `topology`,
   `tunnel.ready`, and `tunnel.closed`.
 - Requests are `{"v":1,"id":"a1","type":"request","cmd":"...","args":{...}}`.
 - Results are `{"v":1,"id":"a1","type":"result","cmd":"...","ok":true,"data":{...}}`.
@@ -199,7 +236,7 @@ Python examples.
 | 4 | Timeout |
 | 5 | Protocol version mismatch |
 | 6 | Transport dial / listen failure |
-| 7 | Node or tunnel not found / offline |
+| 7 | Edge or tunnel not found / offline |
 | 130 / 143 | SIGINT / SIGTERM |
 
 ## Port reuse

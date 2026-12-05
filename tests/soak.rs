@@ -386,7 +386,7 @@ async fn two_hop_resource_soak_stays_bounded() {
 
         send_request(
             &mut hub_stdin,
-            json!({"v":1,"id":"e1","type":"request","cmd":"enter","args":{"node": edge2_label.as_str()}}),
+            json!({"v":1,"id":"e1","type":"request","cmd":"enter","args":{"edge": edge2_label.as_str()}}),
         )
         .await?;
         let enter = within(read_result(&mut reader, "e1")).await?;

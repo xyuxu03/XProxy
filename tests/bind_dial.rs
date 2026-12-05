@@ -75,7 +75,7 @@ async fn read_online_for_label(
 ) -> Result<Value, String> {
     loop {
         let value = read_json_line(reader).await?;
-        if value["type"] != "event" || value["event"] != "node.online" {
+        if value["type"] != "event" || value["event"] != "edge.online" {
             continue;
         }
         if value["data"]["label"] == label {
@@ -250,9 +250,9 @@ async fn bind_and_dial_attach_dynamic_nodes_and_socks_reaches_target() {
                 .map_err(|error| format!("spawn edge1: {error}"))?,
         );
         let online1 = within(read_online_for_label(&mut reader, &edge1_label)).await?;
-        let node1 = online1["data"]["node"]
+        let node1 = online1["data"]["edge"]
             .as_u64()
-            .ok_or_else(|| format!("edge1 online event missing node number: {online1}"))?;
+            .ok_or_else(|| format!("edge1 online event missing edge number: {online1}"))?;
 
         send_request(
             &mut hub_stdin,
@@ -292,7 +292,7 @@ async fn bind_and_dial_attach_dynamic_nodes_and_socks_reaches_target() {
         }
         let node2 = dial["data"]["number"]
             .as_u64()
-            .ok_or_else(|| format!("dial missing node number: {dial}"))?;
+            .ok_or_else(|| format!("dial missing edge number: {dial}"))?;
         if node2 == node1 {
             return Err(format!(
                 "dial attached the same node as bind: node1={node1}, dial={dial}"
@@ -300,9 +300,9 @@ async fn bind_and_dial_attach_dynamic_nodes_and_socks_reaches_target() {
         }
 
         let online2 = within(read_online_for_label(&mut reader, &edge2_label)).await?;
-        if online2["data"]["node"].as_u64() != Some(node2) {
+        if online2["data"]["edge"].as_u64() != Some(node2) {
             return Err(format!(
-                "dial node number does not match online event: dial={dial} online={online2}"
+                "dial edge number does not match online event: dial={dial} online={online2}"
             ));
         }
 
@@ -323,12 +323,12 @@ async fn bind_and_dial_attach_dynamic_nodes_and_socks_reaches_target() {
 
         send_request(
             &mut hub_stdin,
-            json!({"v":1,"id":"e1","type":"request","cmd":"enter","args":{"node": edge2_label.as_str()}}),
+            json!({"v":1,"id":"e1","type":"request","cmd":"enter","args":{"edge": edge2_label.as_str()}}),
         )
         .await?;
         let enter = within(read_result(&mut reader, "e1")).await?;
         if enter["ok"] != true || enter["data"]["number"].as_u64() != Some(node2) {
-            return Err(format!("enter did not select dialed node: {enter}"));
+            return Err(format!("enter did not select dialed edge: {enter}"));
         }
 
         send_request(
@@ -370,7 +370,7 @@ async fn bind_and_dial_attach_dynamic_nodes_and_socks_reaches_target() {
             .as_array()
             .and_then(|list| list.iter().find(|tunnel| tunnel["id"] == socks_tunnel.as_str()))
             .ok_or_else(|| format!("SOCKS tunnel missing from list: {tunnels}"))?;
-        if tunnel["node"].as_u64() != Some(node2)
+        if tunnel["edge"].as_u64() != Some(node2)
             || tunnel["kind"] != "socks"
             || !tunnel["detail"]
                 .as_str()
@@ -411,9 +411,11 @@ async fn bind_and_dial_attach_dynamic_nodes_and_socks_reaches_target() {
 }
 
 fn topology_has(topology: &Value, label: &str, number: u64) -> bool {
-    topology["data"]["nodes"].as_array().is_some_and(|nodes| {
-        nodes
-            .iter()
-            .any(|node| node["label"] == label && node["number"].as_u64() == Some(number))
-    })
+    topology["data"]["entries"]
+        .as_array()
+        .is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|node| node["label"] == label && node["number"].as_u64() == Some(number))
+        })
 }

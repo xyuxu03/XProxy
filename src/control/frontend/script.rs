@@ -73,8 +73,8 @@ mod tests {
         let code = run_script(&executor, &options, &mut out, &mut log).await;
         assert_eq!(code, 7);
         let text = String::from_utf8(out).unwrap();
-        assert_eq!(text.matches("node(s)").count(), 1);
-        assert!(text.contains("unknown node"));
+        assert_eq!(text.matches("edge(s)").count(), 1);
+        assert!(text.contains("unknown edge"));
     }
 
     #[tokio::test]

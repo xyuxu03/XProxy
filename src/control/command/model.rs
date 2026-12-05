@@ -7,7 +7,7 @@ use std::time::Duration;
 /// Default `wait` timeout in seconds.
 pub const DEFAULT_WAIT_SECONDS: u64 = 30;
 
-/// A node selector: either the topology number or the stable peer id.
+/// An edge selector: either the topology number or the stable peer id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeRef {
     /// Topology number assigned by the hub (`1`, `2`, ...).
@@ -51,19 +51,19 @@ pub enum LabelOp {
 pub enum Command {
     /// Synchronize and display the tree.
     Topology,
-    /// Wait until at least `count` nodes are connected.
+    /// Wait until at least `count` edges are connected.
     Wait { count: usize, timeout: Duration },
-    /// Select a node as the operation target.
+    /// Select an edge as the operation target.
     Enter { node: NodeRef },
     /// Return to the hub context.
     Leave,
-    /// Show the selected node number and label.
+    /// Show the selected edge number and label.
     Show,
-    /// Show, set or clear the selected node label.
+    /// Show, set or clear the selected edge label.
     Label(LabelOp),
     /// Listen on a port through the selected context.
     Bind { port: u16 },
-    /// Connect to a new node through the selected context.
+    /// Connect to a new edge through the selected context.
     Dial { host: IpAddr, port: u16 },
     /// Create an SSH tunnel through the selected context.
     Ssh {
@@ -84,13 +84,13 @@ pub enum Command {
         listen: SocketAddr,
         node: Option<NodeRef>,
     },
-    /// Listen on the hub and forward to `rhost:rport` through the selected node.
+    /// Listen on the hub and forward to `rhost:rport` through the selected edge.
     ForwardLocal {
         rhost: IpAddr,
         rport: u16,
         lport: u16,
     },
-    /// Listen on the selected node and forward back to `lhost:lport`.
+    /// Listen on the selected edge and forward back to `lhost:lport`.
     ForwardRemote {
         lhost: IpAddr,
         lport: u16,
@@ -110,7 +110,7 @@ impl Command {
     /// Canonical full command name used in JSONL `cmd` fields.
     pub fn name(&self) -> &'static str {
         match self {
-            Self::Topology => "topology",
+            Self::Topology => "topo",
             Self::Wait { .. } => "wait",
             Self::Enter { .. } => "enter",
             Self::Leave => "leave",

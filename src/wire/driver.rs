@@ -643,7 +643,7 @@ impl NodeDriver {
             .await
             .map_err(|e| Error::Topology(format!("{e}")))?
             .ok_or_else(|| {
-                Error::NodeGone(format!("no route to {dst}; node is offline or unknown"))
+                Error::NodeGone(format!("no route to {dst}; edge is offline or unknown"))
             })?;
         let sess = self
             .inner

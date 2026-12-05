@@ -110,7 +110,7 @@ async fn socks_half_close_propagates_in_both_directions() {
             "1",
             "--wait-timeout",
             "10s",
-            "--node",
+            "--edge",
             "1",
             "--socks",
             &socks_port.to_string(),

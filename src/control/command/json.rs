@@ -27,7 +27,7 @@ impl Command {
                     parse_listen(&port)?
                 }
             };
-            let node = match json_field(args, &["node"]) {
+            let node = match json_field(args, &["edge"]) {
                 Some(raw) => Some(parse_node(&raw)?),
                 None => None,
             };
@@ -154,7 +154,7 @@ fn object_positional(cmd: &str, args: &Value) -> Result<Vec<String>, ControlErro
                 out.push(timeout);
             }
         }
-        "enter" => out.push(required(&["node", "id"])?),
+        "enter" => out.push(required(&["edge", "id"])?),
         "label" => {
             if args.get("clear").and_then(Value::as_bool).unwrap_or(false) {
                 out.push("--clear".to_string());
@@ -252,7 +252,7 @@ mod tests {
 
         let cmd = Command::from_json(
             "proxy socks",
-            &serde_json::json!({"listen": "127.0.0.1:1080", "node": 2}),
+            &serde_json::json!({"listen": "127.0.0.1:1080", "edge": 2}),
         )
         .unwrap();
         assert_eq!(

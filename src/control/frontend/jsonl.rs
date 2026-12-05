@@ -185,7 +185,7 @@ mod tests {
         };
         let executor = exec(options);
         let input = b"{\"v\":1,\"id\":\"a1\",\"type\":\"request\",\"cmd\":\"topology\"}\n\
-                      {\"v\":1,\"id\":\"a2\",\"type\":\"request\",\"cmd\":\"enter\",\"args\":{\"node\":9}}\n";
+                      {\"v\":1,\"id\":\"a2\",\"type\":\"request\",\"cmd\":\"enter\",\"args\":{\"edge\":9}}\n";
         let mut out = Vec::new();
         let code = run_jsonl(&executor, &input[..], &mut out).await;
         assert_eq!(code, 0);
@@ -200,7 +200,7 @@ mod tests {
         assert_eq!(lines[1]["data"]["root"], "root");
         assert_eq!(lines[2]["id"], "a2");
         assert_eq!(lines[2]["ok"], false);
-        assert_eq!(lines[2]["error"]["code"], "unknown_node");
+        assert_eq!(lines[2]["error"]["code"], "unknown_edge");
     }
 
     #[tokio::test]
@@ -228,8 +228,8 @@ mod tests {
         let emitted = Arc::new(Notify::new());
         let backend = Arc::new(EventBackend::with_signal(
             vec![ControlEvent {
-                event: "node.online".into(),
-                data: serde_json::json!({"node": 2, "addr": "10.0.0.2:5555"}),
+                event: "edge.online".into(),
+                data: serde_json::json!({"edge": 2, "addr": "10.0.0.2:5555"}),
             }],
             emitted.clone(),
         ));
@@ -262,8 +262,8 @@ mod tests {
             .collect();
         assert_eq!(lines[0]["event"], "hello");
         assert_eq!(lines[1]["type"], "event");
-        assert_eq!(lines[1]["event"], "node.online");
-        assert_eq!(lines[1]["data"]["node"], 2);
+        assert_eq!(lines[1]["event"], "edge.online");
+        assert_eq!(lines[1]["data"]["edge"], 2);
         assert!(lines[1].get("id").is_none());
         assert_eq!(lines[2]["id"], "a1");
         assert_eq!(lines[2]["ok"], true);
@@ -318,8 +318,8 @@ mod tests {
     #[tokio::test]
     async fn jsonl_reports_event_output_failure() {
         let backend = Arc::new(EventBackend::new(vec![ControlEvent {
-            event: "node.online".into(),
-            data: serde_json::json!({"node": 1}),
+            event: "edge.online".into(),
+            data: serde_json::json!({"edge": 1}),
         }]));
         let executor = Executor::new(
             backend,

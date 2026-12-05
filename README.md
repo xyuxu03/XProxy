@@ -27,17 +27,49 @@ cargo zigbuild --release --target x86_64-unknown-linux-musl
 `armv7`（`musleabihf`）。发布配置使用 `lto=fat`、
 `codegen-units=1`、`panic=abort`、`strip=symbols`。
 
+## 核心概念
+
+- **hub**：控制根。运行交互/JSONL 控制面，维护在线拓扑，并在本机暴露
+  SOCKS5、`forward local`、`bind` 等监听。它通过选中的 edge 访问目标网络。
+- **edge**：部署在目标侧的节点。向上连接 hub 或父 edge（也可由父侧拨入），
+  实际执行 dial、`forward remote` 监听、`exec` 和文件传输。多个 edge 逐级
+  连接形成树。
+- **edge 编号**：拓扑里的每个 edge 有稳定编号；`--edge 1` 选中第一个在线
+  edge，`--edge 2` 选中更深一层的 edge。多跳只是 edge 之间再连一层，没有
+  额外的“node”角色。
+- **链路方向**：`edge --listen` + `hub --connect` 表示 hub 主动连 edge；
+  `hub --listen` + `edge --connect` 表示 edge 主动连 hub。两种方式只决定谁
+  发起 TCP，不改变 hub/edge 的角色。
+
 ## 快速开始
 
 同一条链路上的 hub 与 edge 必须使用相同的 `--passwd`。
+
+### 交互式（人类）
 
 ```bash
 # 终端 1：edge 监听 hub 接入
 xproxy edge --listen 0.0.0.0:9999 --passwd 'ChangeMe!'
 
-# 终端 2：hub 连接 edge，等待节点、选择节点并开启 SOCKS5
+# 终端 2：hub 连接 edge，进入 TTY 控制面
+xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!'
+```
+
+在 hub 的 TTY 里手动选择 edge：
+
+```text
+topo
+enter 1
+proxy socks 11080
+```
+
+### 一条命令 / 自动化
+
+`--wait` 是就绪屏障，主要给 `-c`/`--script`、JSONL 和 CI 使用；交互式可以省略。
+
+```bash
 xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
-  --wait 1 --node 1 --socks 11080 --stay
+  --wait 1 --edge 1 --socks 11080 --stay
 ```
 
 验证：
@@ -82,15 +114,16 @@ xproxy version
 | `--json` | stdout 只输出 JSONL，人类可读输出转到 stderr。 |
 | `--stay` | 批量结束后继续运行，保持代理与转发监听。 |
 | `--no-banner` | 不显示交互 banner。 |
-| `--wait N` | 等待至少 N 个在线节点（简写 `wait N`，包含多跳节点）。 |
+| `--wait N` | 自动化/批量模式的就绪屏障：等待至少 N 个在线 edge（简写 `wait N`，包含多跳 edge）。交互式可省略。 |
 | `--wait-timeout 30s` | `--wait` 超时，最小 1s，默认 30s。 |
-| `--node id\|number\|label` | 选择节点（简写 `topology; enter`）。 |
-| `--socks port` | 为 `--node` 开启 SOCKS5（简写 `proxy socks`）。 |
-| `--forward-local rhost:rport:lport` | 为 `--node` 增加本地转发（可重复）。 |
-| `--forward-remote lhost:lport:rport` | 为 `--node` 增加远程转发（可重复）。 |
+| `--edge id\|number\|label` | 选择一个在线 edge（简写 `topo; enter`）。 |
+| `--socks port` | 为选中的 edge 开启 SOCKS5（简写 `proxy socks`）。 |
+| `--forward-local rhost:rport:lport` | 本地转发：hub 监听 `lport`，入站连接经选中的 edge 访问 `rhost:rport`（可重复）。 |
+| `--forward-remote lhost:lport:rport` | 远程转发：选中的 edge 监听 `rport`，入站连接经 hub 回连 `lhost:lport`（可重复）。 |
 
 `--listen` 与 `--connect` 互斥；`-c` 与 `--script` 互斥。`--socks`、
-`--forward-local` 与 `--forward-remote` 都需要 `--node`。长隧道（`proxy socks`、
+`--forward-local` 与 `--forward-remote` 都需要先用 `--edge` 选中一个在线
+edge。长隧道（`proxy socks`、
 `forward local`、`forward remote`、`bind`、`ssh`）在批量模式下必须配合
 `--stay`，否则返回用法错误。
 
@@ -133,11 +166,11 @@ xproxy edge --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
 | 命令 | 说明 |
 |---|---|
 | `help` / `exit` | 显示帮助 / 退出。 |
-| `topology` | 同步并显示树形拓扑。 |
-| `wait [count] [timeout_seconds]` | 等待至少 count 个节点接入。 |
-| `enter <id\|number\|label>` | 选择操作目标节点；返回 hub 使用 `leave`。 |
+| `topo`（别名 `topology`） | 同步并显示树形拓扑。 |
+| `wait [count] [timeout_seconds]` | 等待至少 count 个在线 edge 接入。 |
+| `enter <id\|number\|label>` | 选择操作目标 edge；返回 hub 使用 `leave`。 |
 | `leave` | 返回 hub 上下文。 |
-| `show` | 显示所选节点编号与标签。 |
+| `show` | 显示所选 edge 编号与标签。 |
 | `label [--clear \| <label>]` | 查看、设置或清空标签。 |
 | `bind <port>` | 在 hub 上增加一个供 edge 接入的监听端口。 |
 | `dial <ip> <port>` | 从 hub 拨号接入一个 edge 监听地址。 |
@@ -160,7 +193,7 @@ xproxy edge --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
 的结果数据为 `{"bytes": N}`。控制面结果本身不内嵌 SHA-256；E2E 测试会独立校验
 源文件与远端/回传文件的 SHA-256。
 
-链路断开会剪枝节点并销毁相关会话，同时触发拓扑重同步。使用相同稳定 label
+链路断开会剪枝 edge 子树并销毁相关会话，同时触发拓扑重同步。使用相同稳定 label
 重启 edge 可恢复按 label 固定的 SOCKS/forward-local 选择和 forward-remote 重挂载；
 已建立的应用层流不会被透明迁移。
 
@@ -168,11 +201,11 @@ xproxy edge --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
 
 ```bash
 xproxy hub --listen 0.0.0.0:9999 --passwd 'ChangeMe!' \
-  -c 'wait 1 30; topology; enter 1; proxy socks 1080' --stay --json
+  -c 'wait 1 30; topo; enter 1; proxy socks 1080' --stay --json
 ```
 
 - 启动先发 `hello` 事件，监听就绪发 `ready` 事件。
-- 运行期事件包括 `node.online`、`node.offline`、`topology`、`tunnel.ready`、
+- 运行期事件包括 `edge.online`、`edge.offline`、`topology`、`tunnel.ready`、
   `tunnel.closed`。
 - 请求为 `{"v":1,"id":"a1","type":"request","cmd":"...","args":{...}}`。
 - 结果为 `{"v":1,"id":"a1","type":"result","cmd":"...","ok":true,"data":{...}}`。
@@ -192,7 +225,7 @@ xproxy hub --listen 0.0.0.0:9999 --passwd 'ChangeMe!' \
 | 4 | 超时 |
 | 5 | 协议版本不匹配 |
 | 6 | 传输拨号/监听失败 |
-| 7 | 节点或隧道不存在、离线 |
+| 7 | edge 或隧道不存在、离线 |
 | 130 / 143 | SIGINT / SIGTERM |
 
 ## 端口复用

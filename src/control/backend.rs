@@ -24,9 +24,9 @@ use crate::control::error::ControlError;
 /// Prompt context returned by the runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ContextInfo {
-    /// Topology number of the selected node, or `0` for the hub context.
+    /// Topology number of the selected edge, or `0` for the hub context.
     pub node: u32,
-    /// Whether the selected node is online.
+    /// Whether the selected edge is online.
     pub online: bool,
     /// Current label, empty when unset.
     pub label: String,
@@ -63,7 +63,7 @@ impl Default for ContextInfo {
 /// Runtime event delivered to the JSONL frontend while it is idle.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ControlEvent {
-    /// Event name, for example `node.online`.
+    /// Event name, for example `edge.online`.
     pub event: String,
     /// Event payload placed in the JSONL `data` field.
     pub data: Value,
@@ -77,12 +77,12 @@ pub trait Backend: Send + Sync {
         Err(ControlError::integration_pending("topology"))
     }
 
-    /// Block until `count` nodes are connected or the timeout elapses.
+    /// Block until `count` edges are connected or the timeout elapses.
     async fn wait(&self, _count: usize, _timeout: Duration) -> Result<Value, ControlError> {
         Err(ControlError::integration_pending("wait"))
     }
 
-    /// Select a node as the operation target.
+    /// Select an edge as the operation target.
     async fn enter(&self, _node: NodeRef) -> Result<Value, ControlError> {
         Err(ControlError::integration_pending("enter"))
     }
@@ -92,12 +92,12 @@ pub trait Backend: Send + Sync {
         Err(ControlError::integration_pending("leave"))
     }
 
-    /// Return the selected node number and label.
+    /// Return the selected edge number and label.
     async fn show(&self) -> Result<Value, ControlError> {
         Err(ControlError::integration_pending("show"))
     }
 
-    /// Show, set or clear the selected node label.
+    /// Show, set or clear the selected edge label.
     async fn label(&self, _op: LabelOp) -> Result<Value, ControlError> {
         Err(ControlError::integration_pending("label"))
     }
@@ -107,7 +107,7 @@ pub trait Backend: Send + Sync {
         Err(ControlError::integration_pending("bind"))
     }
 
-    /// Connect to a new node through the selected context.
+    /// Connect to a new edge through the selected context.
     async fn dial(&self, _host: IpAddr, _port: u16) -> Result<Value, ControlError> {
         Err(ControlError::integration_pending("dial"))
     }
@@ -181,7 +181,7 @@ pub trait Backend: Send + Sync {
         Err(ControlError::integration_pending("tunnel close"))
     }
 
-    /// Current prompt context (node number, online flag, label).
+    /// Current prompt context (edge number, online flag, label).
     async fn context(&self) -> ContextInfo {
         ContextInfo::hub()
     }

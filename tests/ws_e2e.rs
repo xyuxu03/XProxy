@@ -134,7 +134,7 @@ async fn ws_single_hop_socks5_reaches_http_target() {
             "1",
             "--wait-timeout",
             "10s",
-            "--node",
+            "--edge",
             "1",
             "--socks",
             &socks,
@@ -327,9 +327,9 @@ async fn ws_two_hop_socks5_reaches_http_target_via_deep_edge() {
         if topology["ok"] != true {
             return Err(format!("topology failed: {topology}"));
         }
-        let nodes = topology["data"]["nodes"]
+        let nodes = topology["data"]["entries"]
             .as_array()
-            .ok_or_else(|| format!("topology missing nodes: {topology}"))?;
+            .ok_or_else(|| format!("topology missing entries: {topology}"))?;
         let edge1_node = nodes
             .iter()
             .find(|node| node["label"] == edge1_label.as_str())
@@ -345,7 +345,7 @@ async fn ws_two_hop_socks5_reaches_http_target_via_deep_edge() {
             return Err(format!("edge2 is not a child of edge1: {topology}"));
         }
         if edge2_node["number"] == edge1_node["number"] {
-            return Err(format!("edge1 and edge2 share a node number: {topology}"));
+            return Err(format!("edge1 and edge2 share an edge number: {topology}"));
         }
         if edge1_node["direct"] != true || edge2_node["direct"] != false {
             return Err(format!("edge depths are wrong: {topology}"));
@@ -355,7 +355,7 @@ async fn ws_two_hop_socks5_reaches_http_target_via_deep_edge() {
             &mut hub_stdin,
             "e1",
             "enter",
-            json!({"node": edge2_label.as_str()}),
+            json!({"edge": edge2_label.as_str()}),
         )
         .await?;
         let enter = read_result(&mut reader, "e1").await?;
@@ -367,7 +367,7 @@ async fn ws_two_hop_socks5_reaches_http_target_via_deep_edge() {
             || enter["data"]["label"] != edge2_label.as_str()
         {
             return Err(format!(
-                "selected node is not the deep edge2: enter={enter} topology={topology}"
+                "selected edge is not the deep edge2: enter={enter} topology={topology}"
             ));
         }
 
@@ -385,7 +385,7 @@ async fn ws_two_hop_socks5_reaches_http_target_via_deep_edge() {
 
         edge2_node["number"]
             .as_u64()
-            .ok_or_else(|| format!("edge2 has no node number: {topology}"))
+            .ok_or_else(|| format!("edge2 has no edge number: {topology}"))
     }
     .await;
 
@@ -405,7 +405,7 @@ async fn ws_two_hop_socks5_reaches_http_target_via_deep_edge() {
             panic!("ws two-hop setup failed: {error}\n{log_text}");
         }
     };
-    assert!(deep_number >= 1, "deep node number must be assigned");
+    assert!(deep_number >= 1, "deep edge number must be assigned");
 
     let url = format!("http://127.0.0.1:{target_port}/");
     let body = timeout(

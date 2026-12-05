@@ -36,7 +36,7 @@ pub struct ControlOptions {
     pub wait: Option<usize>,
     /// `--wait-timeout`: timeout for the shorthand `wait`.
     pub wait_timeout: Duration,
-    /// `--node`: shorthand `enter <node>`.
+    /// `--edge`: shorthand `enter <edge>`.
     pub node: Option<String>,
     /// `--socks PORT`: shorthand `proxy socks PORT`.
     pub socks: Option<u16>,
@@ -106,7 +106,7 @@ impl ControlOptions {
         }
         if let Some(node) = &self.node {
             if node.trim().is_empty() {
-                return Err(ControlError::usage("--node requires a value"));
+                return Err(ControlError::usage("--edge requires a value"));
             }
         }
         if let Some(socks) = self.socks {
@@ -114,14 +114,14 @@ impl ControlOptions {
                 return Err(ControlError::usage("--socks must be between 1 and 65535"));
             }
             if self.node.is_none() {
-                return Err(ControlError::usage("--socks requires --node"));
+                return Err(ControlError::usage("--socks requires --edge"));
             }
         }
         if !self.forward_local.is_empty() && self.node.is_none() {
-            return Err(ControlError::usage("--forward-local requires --node"));
+            return Err(ControlError::usage("--forward-local requires --edge"));
         }
         if !self.forward_remote.is_empty() && self.node.is_none() {
-            return Err(ControlError::usage("--forward-remote requires --node"));
+            return Err(ControlError::usage("--forward-remote requires --edge"));
         }
         for command in self.forward_local.iter().chain(&self.forward_remote) {
             parse_line(command).map_err(|error| ControlError::usage(error.message))?;
@@ -130,7 +130,7 @@ impl ControlOptions {
     }
 
     /// Commands generated from shorthand flags, in contract order:
-    /// `wait; topology; enter; proxy socks`.
+    /// `wait; topo; enter; proxy socks`.
     pub fn shorthand_commands(&self) -> Vec<String> {
         let mut commands = Vec::new();
         if let Some(wait) = self.wait {
@@ -144,7 +144,7 @@ impl ControlOptions {
             || !self.forward_local.is_empty()
             || !self.forward_remote.is_empty();
         if needs_context {
-            commands.push("topology".to_string());
+            commands.push("topo".to_string());
             if let Some(node) = &self.node {
                 commands.push(format!("enter {}", node.trim()));
             }
@@ -333,14 +333,14 @@ impl<B: Backend> Executor<B> {
 pub fn usage_text() -> String {
     r#"  help                                     Show this help.
   exit                                     Exit the control loop.
-  topology                                 Sync and display the network topology.
-  wait       [count] [timeout_seconds]     Wait until at least count nodes are connected.
-  enter      [id|number]                   Select a node as the operation target.
+  topo                                     Sync and display the network topology.
+  wait       [count] [timeout_seconds]     Wait until at least count edges are connected.
+  enter      [id|number|label]             Select an edge as the operation target.
   leave                                    Return to the hub context.
-  show                                     Show the selected node number and label.
-  label      [--clear | <label>]           Show, set or clear the selected node label.
+  show                                     Show the selected edge number and label.
+  label      [--clear | <label>]           Show, set or clear the selected edge label.
   bind       [lport]                       Listen on a port through the selected context.
-  dial       [rhost] [rport]               Connect to a new node through the selected context.
+  dial       [rhost] [rport]               Connect to a new edge through the selected context.
   ssh        [user@host:port] [dport]      Create an SSH tunnel through the selected context.
   exec       <command...>                  Run a command on the selected context.
   file push  [local_file] [remote_file]    Push a file to the selected context.
@@ -352,11 +352,11 @@ pub fn usage_text() -> String {
   tunnel close [tunnel_id]                 Close a tunnel.
 
 Batch mode:
-  xproxy hub --listen 0.0.0.0:9999 --passwd ChangeMe -c "wait 1 30; topology; enter 1; proxy socks 1080" --stay --json
+  xproxy hub --listen 0.0.0.0:9999 --passwd ChangeMe -c "wait 1 30; topo; enter 1; proxy socks 1080" --stay --json
   xproxy hub --listen 0.0.0.0:9999 --passwd ChangeMe --script ops.txt --stay
 
-Shorthand (expands to wait; topology; enter; proxy socks):
-  xproxy hub --listen 0.0.0.0:9999 --passwd ChangeMe --wait 1 --node 1 --socks 1080 --stay --json
+Shorthand (expands to wait; topo; enter; proxy socks):
+  xproxy hub --listen 0.0.0.0:9999 --passwd ChangeMe --wait 1 --edge 1 --socks 1080 --stay --json
 
 Exit codes:
   0 success  1 runtime  2 usage  3 auth  4 timeout  5 protocol  6 transport  7 not found/offline
@@ -382,7 +382,7 @@ mod tests {
     impl Backend for MockBackend {
         async fn topology(&self) -> Result<Value, ControlError> {
             self.calls.lock().unwrap().push("topology".into());
-            Ok(json!({"root": "r", "nodes": []}))
+            Ok(json!({"root": "r", "entries": []}))
         }
 
         async fn enter(&self, node: NodeRef) -> Result<Value, ControlError> {
@@ -393,7 +393,7 @@ mod tests {
             if node == NodeRef::Number(9) {
                 return Err(ControlError::unknown_node("9"));
             }
-            Ok(json!({"node": 1, "id": "peer-1"}))
+            Ok(json!({"number": 1, "id": "peer-1", "label": null, "online": true}))
         }
 
         async fn label(&self, op: LabelOp) -> Result<Value, ControlError> {
@@ -539,7 +539,7 @@ mod tests {
             options.shorthand_commands(),
             vec![
                 "wait 2 45",
-                "topology",
+                "topo",
                 "enter 3",
                 "proxy socks 1080",
                 "forward local 10.0.0.5 80 18080",
@@ -553,7 +553,7 @@ mod tests {
         };
         assert_eq!(
             forwards_only.shorthand_commands(),
-            vec!["topology", "enter 3", "forward local 10.0.0.5 80 18080"]
+            vec!["topo", "enter 3", "forward local 10.0.0.5 80 18080"]
         );
     }
 

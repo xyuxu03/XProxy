@@ -172,7 +172,7 @@ async fn wss_single_hop_ca_verification_socks_curl() {
             "1",
             "--wait-timeout",
             "30s",
-            "--node",
+            "--edge",
             "1",
             "--socks",
             &socks_port.to_string(),
@@ -440,9 +440,9 @@ async fn wss_two_hop_skip_verify_socks_curl() {
         if topology["ok"] != true {
             return Err(format!("topology failed: {topology}"));
         }
-        let nodes = topology["data"]["nodes"]
+        let nodes = topology["data"]["entries"]
             .as_array()
-            .ok_or_else(|| format!("topology missing nodes: {topology}"))?;
+            .ok_or_else(|| format!("topology missing entries: {topology}"))?;
         let edge1_node = nodes
             .iter()
             .find(|node| node["label"] == edge1_label.as_str())
@@ -458,7 +458,7 @@ async fn wss_two_hop_skip_verify_socks_curl() {
             return Err(format!("edge2 is not a child of edge1: {topology}"));
         }
         if edge2_node["number"] == edge1_node["number"] {
-            return Err(format!("edge1 and edge2 share a node number: {topology}"));
+            return Err(format!("edge1 and edge2 share an edge number: {topology}"));
         }
         if edge1_node["direct"] != true || edge2_node["direct"] != false {
             return Err(format!("edge depths are wrong: {topology}"));
@@ -468,7 +468,7 @@ async fn wss_two_hop_skip_verify_socks_curl() {
             &mut hub_stdin,
             "e1",
             "enter",
-            json!({"node": edge2_label.as_str()}),
+            json!({"edge": edge2_label.as_str()}),
         )
         .await?;
         let enter = read_result(&mut reader, "e1").await?;
@@ -480,7 +480,7 @@ async fn wss_two_hop_skip_verify_socks_curl() {
             || enter["data"]["label"] != edge2_label.as_str()
         {
             return Err(format!(
-                "selected node is not the deep edge2: enter={enter} topology={topology}"
+                "selected edge is not the deep edge2: enter={enter} topology={topology}"
             ));
         }
 
@@ -498,7 +498,7 @@ async fn wss_two_hop_skip_verify_socks_curl() {
 
         edge2_node["number"]
             .as_u64()
-            .ok_or_else(|| format!("edge2 has no node number: {topology}"))
+            .ok_or_else(|| format!("edge2 has no edge number: {topology}"))
     }
     .await;
 
@@ -662,11 +662,11 @@ async fn wss_wrong_trust_fails_promptly_without_node() {
     let wait1 = read_result(&mut reader, "w1").await.expect("wait1 result");
     assert_eq!(
         wait1["ok"], false,
-        "wrong CA must not attach a node: {wait1}"
+        "wrong CA must not attach an edge: {wait1}"
     );
     assert_eq!(wait1["error"]["code"], "timeout", "{wait1}");
 
-    // 3) Wrong fingerprint: rejected by the pin verifier, again no node.
+    // 3) Wrong fingerprint: rejected by the pin verifier, again no edge.
     let edge_stderr = std::fs::OpenOptions::new()
         .append(true)
         .open(&edge_log)

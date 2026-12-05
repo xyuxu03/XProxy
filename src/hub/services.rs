@@ -26,7 +26,7 @@ impl HubRuntime {
     // --- tunnel starts -------------------------------------------------------
 
     /// `proxy socks`: hub listens `listen`; each CONNECT dials the target
-    /// through the selected node (resolved per connection).
+    /// through the selected edge (resolved per connection).
     pub async fn start_socks(
         self: &Arc<Self>,
         listen: SocketAddr,
@@ -38,7 +38,7 @@ impl HubRuntime {
         };
         if pivot.is_none() {
             return Err(Error::Usage(
-                "proxy socks: select a node first (enter <id>) or pass one".into(),
+                "proxy socks: select an edge first (enter <id>) or pass one".into(),
             ));
         }
         let listener = TcpListener::bind(listen)
@@ -62,7 +62,7 @@ impl HubRuntime {
     }
 
     /// `forward local <rhost> <rport> <lport>` (§4.4): hub listens `lport`;
-    /// traffic dials `rhost:rport` through the selected node.
+    /// traffic dials `rhost:rport` through the selected edge.
     pub async fn start_forward_local(
         self: &Arc<Self>,
         rhost: &str,
@@ -75,7 +75,7 @@ impl HubRuntime {
             None => self.current().await,
         };
         if pivot.is_none() {
-            return Err(Error::Usage("forward local: select a node first".into()));
+            return Err(Error::Usage("forward local: select an edge first".into()));
         }
         let listen = format!("0.0.0.0:{lport}");
         let listener = TcpListener::bind(&listen)
@@ -126,7 +126,7 @@ impl HubRuntime {
             None => self.current().await,
         };
         let pivot =
-            pivot.ok_or_else(|| Error::Usage("forward remote: select a node first".into()))?;
+            pivot.ok_or_else(|| Error::Usage("forward remote: select an edge first".into()))?;
         let back = format!("{}:{}", lhost, lport);
         let bind = format!("0.0.0.0:{rport}");
         let params = serde_json::json!({ "bind": bind, "back": back });

@@ -57,7 +57,7 @@ pub fn parse_fields(fields: &[String]) -> Result<Command, ControlError> {
     match name.as_str() {
         "help" => no_args(&name, args).map(|()| Command::Help),
         "exit" => no_args(&name, args).map(|()| Command::Exit),
-        "topology" => no_args(&name, args).map(|()| Command::Topology),
+        "topo" => no_args(&name, args).map(|()| Command::Topology),
         "leave" => no_args(&name, args).map(|()| Command::Leave),
         "show" => no_args(&name, args).map(|()| Command::Show),
         "exec" => parse_exec(args),
@@ -81,7 +81,11 @@ pub fn parse_fields(fields: &[String]) -> Result<Command, ControlError> {
 
 /// Split a field vector into its canonical command name and remaining args.
 fn split_command(fields: &[String]) -> (String, &[String]) {
-    let head = fields[0].as_str();
+    // `topology` is a compatibility alias for the canonical `topo` name.
+    let head = match fields[0].as_str() {
+        "topology" => "topo",
+        other => other,
+    };
     let rest = &fields[1..];
     match head {
         "proxy" | "forward" | "file" | "tunnel" => match rest.first() {
@@ -131,7 +135,7 @@ fn parse_ip(raw: &str) -> Result<IpAddr, ControlError> {
 pub(super) fn parse_node(raw: &str) -> Result<NodeRef, ControlError> {
     let raw = raw.trim();
     if raw.is_empty() {
-        return Err(ControlError::usage("node id must not be empty"));
+        return Err(ControlError::usage("edge selector must not be empty"));
     }
     if let Ok(number) = raw.parse::<u32>() {
         return Ok(NodeRef::Number(number));
@@ -192,7 +196,7 @@ fn parse_exec(args: &[String]) -> Result<Command, ControlError> {
 }
 
 fn parse_enter(args: &[String]) -> Result<Command, ControlError> {
-    arity("enter", args, 1, "usage: enter <id|number>")?;
+    arity("enter", args, 1, "usage: enter <id|number|label>")?;
     Ok(Command::Enter {
         node: parse_node(&args[0])?,
     })
@@ -384,6 +388,16 @@ mod tests {
             parse_line("tunnel close t1").unwrap(),
             Command::TunnelClose { id: "t1".into() }
         );
+    }
+
+    #[test]
+    fn topo_is_canonical_and_topology_is_an_alias() {
+        assert_eq!(parse_line("topo").unwrap(), Command::Topology);
+        assert_eq!(parse_line("topology").unwrap(), Command::Topology);
+        assert_eq!(parse_line("topo").unwrap().name(), "topo");
+        assert_eq!(parse_line("topology").unwrap().name(), "topo");
+        assert_eq!(command_name("topology"), "topo");
+        assert_eq!(command_name("topo"), "topo");
     }
 
     #[test]

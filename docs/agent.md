@@ -2,7 +2,7 @@
 
 XProxy is one static binary with four subcommands: `hub`, `edge`, `ctl`, and
 `version`. A **hub** is the control root. **Edges** connect to a parent and form
-a tree, so one hub process can drive every node. This page is the scriptable
+a tree, so one hub process can drive every edge. This page is the scriptable
 contract: flags, JSONL events, exit codes, and copy-paste examples. Everything
 is bash- or Python-only; no client library is required.
 
@@ -19,7 +19,7 @@ is bash- or Python-only; no client library is required.
 | `4` | Timeout. |
 | `5` | Protocol version mismatch or malformed control frame. |
 | `6` | Transport dial or listen failure. |
-| `7` | Node or tunnel not found, or node offline. |
+| `7` | Edge or tunnel not found, or edge offline. |
 | `130` | Interrupted by `SIGINT`. |
 | `143` | Terminated by `SIGTERM`. |
 
@@ -43,14 +43,14 @@ Before reading any request the hub emits `hello`. Once every requested listener
 is bound it emits `ready`. Both are events:
 
 ```json
-{"v":1,"type":"event","event":"hello","data":{"version":"3.0.0","protocol":1,"commands":["topology","wait","enter","leave","show","label","bind","dial","ssh","exec","file push","file pull","proxy socks","forward local","forward remote","tunnel list","tunnel close","help","exit"]}}
+{"v":1,"type":"event","event":"hello","data":{"version":"3.0.0","protocol":1,"commands":["topo","topology","wait","enter","leave","show","label","bind","dial","ssh","exec","file push","file pull","proxy socks","forward local","forward remote","tunnel list","tunnel close","help","exit"]}}
 {"v":1,"type":"event","event":"ready","data":{"listen":"127.0.0.1:1080"}}
 ```
 
 ### 2.2 Request
 
 ```json
-{"v":1,"id":"a1","type":"request","cmd":"proxy socks","args":{"listen":"127.0.0.1:1080","node":1}}
+{"v":1,"id":"a1","type":"request","cmd":"proxy socks","args":{"listen":"127.0.0.1:1080","edge":1}}
 ```
 
 | Field | Type | Notes |
@@ -66,7 +66,7 @@ is bound it emits `ready`. Both are events:
 
 ```json
 {"v":1,"id":"a1","type":"result","cmd":"proxy socks","ok":true,"data":{"tunnel_id":"t1","listen":"127.0.0.1:1080"}}
-{"v":1,"id":"a2","type":"result","cmd":"enter","ok":false,"error":{"code":"unknown_node","message":"unknown node \"9\".","retryable":false,"hint":"run `topology` after the node connects, or use --wait."}}
+{"v":1,"id":"a2","type":"result","cmd":"enter","ok":false,"error":{"code":"unknown_edge","message":"unknown edge \"9\".","retryable":false,"hint":"run `topo` after the edge connects, or use --wait."}}
 ```
 
 `ok` reflects the real operation result. `data` is present only on success and
@@ -84,8 +84,8 @@ Events have no `id`; they are asynchronous state changes and may interleave with
 results. Current event names and payloads are:
 
 ```json
-{"v":1,"type":"event","event":"node.online","data":{"node":1,"id":"<peer-id>","label":"edge@example"}}
-{"v":1,"type":"event","event":"node.offline","data":{"node":1,"id":"<peer-id>"}}
+{"v":1,"type":"event","event":"edge.online","data":{"edge":1,"id":"<peer-id>","label":"edge@example"}}
+{"v":1,"type":"event","event":"edge.offline","data":{"edge":1,"id":"<peer-id>"}}
 {"v":1,"type":"event","event":"topology","data":{"epoch":5}}
 {"v":1,"type":"event","event":"tunnel.ready","data":{"tunnel_id":"t1","kind":"socks","detail":"socks5 127.0.0.1:1080"}}
 {"v":1,"type":"event","event":"tunnel.closed","data":{"tunnel_id":"t1","reason":"closed by operator"}}
@@ -100,10 +100,10 @@ runtime topology and tunnel changes.
 |---|---|---|---|
 | `invalid_argument` | 2 | no | Bad flag, bad argument or malformed script line. |
 | `unknown_command` | 2 | no | Command is not in the v3 grammar. |
-| `not_selected` | 2 | no | Node-scoped command ran without `enter`. |
+| `not_selected` | 2 | no | Edge-scoped command ran without `enter`. |
 | `script_error` | 2 | no | `--script` file could not be read or parsed. |
-| `unknown_node` | 7 | no | Node number or peer id is not in the topology. |
-| `not_connected` | 7 | yes | Selected node is offline. |
+| `unknown_edge` | 7 | no | Edge number or peer id is not in the topology. |
+| `not_connected` | 7 | yes | Selected edge is offline. |
 | `unknown_tunnel` | 7 | no | Tunnel id is not registered. |
 | `timeout` | 4 | yes | Operation exceeded its deadline. |
 | `auth_failed` | 3 | no | Password mismatch during the Noise handshake. |
@@ -116,9 +116,9 @@ runtime topology and tunnel changes.
 
 | `cmd` | `args` | `data` |
 |---|---|---|
-| `topology` | `{}` | `{"epoch":5,"root":"<id>","nodes":[{"number":1,"id":"<id>","parent":0,"label":"edge@...","description":"...","direct":true}]}` |
-| `wait` | `{"count":1,"timeout_seconds":30}` | `{"count":1,"nodes":[1]}` |
-| `enter` | `{"node":1}`, `{"node":"<label>"}`, or `{"id":"<peer-id>"}` | `{"number":1,"id":"<id>","label":"...","online":true}` |
+| `topo` (alias `topology`) | `{}` | `{"epoch":5,"root":"<id>","entries":[{"number":0,"id":"<hub-id>","parent":null,"label":"hub","description":"","direct":true,"role":"hub"},{"number":1,"id":"<id>","parent":0,"label":"edge@...","description":"...","direct":true,"role":"edge"}]}` |
+| `wait` | `{"count":1,"timeout_seconds":30}` | `{"count":1,"edges":[1]}` |
+| `enter` | `{"edge":1}`, `{"edge":"<label>"}`, or `{"id":"<peer-id>"}` | `{"number":1,"id":"<id>","label":"...","online":true}` |
 | `leave` | `{}` | `{"context":"hub"}` |
 | `show` | `{}` | `{"number":1,"id":"<id>","label":"...","online":true,"description":"..."}` or `{"context":"hub"}` |
 | `label` | `{"label":"prod"}` / `{"description":"prod"}` / `{"clear":true}` / `{}` | `{"description":"..."}` |
@@ -128,18 +128,21 @@ runtime topology and tunnel changes.
 | `exec` | `{"command":"uname -a"}` or a string/array of arguments | `{"output":"...","exit_code":0,"signal":null,"status":"exit","human":"..."}` |
 | `file push` | `{"local":"/tmp/a","remote":"/tmp/b"}` | `{"bytes":N}` |
 | `file pull` | `{"remote":"/tmp/a","local":"/tmp/b"}` | `{"bytes":N}` |
-| `proxy socks` | `{"listen":"127.0.0.1:1080","node":1}` | `{"tunnel_id":"t1","listen":"127.0.0.1:1080","detail":"..."}` |
+| `proxy socks` | `{"listen":"127.0.0.1:1080","edge":1}` | `{"tunnel_id":"t1","listen":"127.0.0.1:1080","detail":"..."}` |
 | `forward local` | `{"rhost":"10.0.0.5","rport":80,"lport":18080}` | `{"tunnel_id":"t1","listen":"0.0.0.0:18080","detail":"..."}` |
 | `forward remote` | `{"lhost":"10.0.0.5","lport":80,"rport":18081}` | `{"tunnel_id":"t1","listen":"0.0.0.0:18081","rport":18081,"remote_bind":18081,"detail":"..."}` |
-| `tunnel list` | `{}` | `{"tunnels":[{"id":"t1","kind":"socks","node":1,"detail":"socks5 127.0.0.1:1080","recovering":false}]}` |
+| `tunnel list` | `{}` | `{"tunnels":[{"id":"t1","kind":"socks","edge":1,"detail":"socks5 127.0.0.1:1080","recovering":false}]}` |
 | `tunnel close` | `{"id":"t1"}` | `{"closed":"t1"}` |
 | `help` | `{}` | `{"usage":"..."}` |
 | `exit` | `{}` | `{"exit":true}` |
 
+`topo` is the canonical command; `topology` remains an accepted alias. The
+runtime event is still `topology`.
+
 `exec` is command-oriented: provide `exec <command...>` (or an equivalent
 JSON string/array/object). Text and JSON string/object forms preserve the shell
 snippet exactly; a JSON array is an argv list and is shell-quoted for `/bin/sh`.
-There is no interactive shell mode. Result data reports collected output plus the
+There is no interactive remote shell mode; the TTY frontend is only a local control shell. Result data reports collected output plus the
 real termination status:
 
 - `exit_code`: numeric exit code, or `null` when not an exit.
@@ -167,8 +170,8 @@ statements, in this order:
 
 ```text
 wait N T
-topology
-enter NODE
+topo
+enter EDGE
 proxy socks PORT
 forward local RHOST RPORT LPORT    # one per --forward-local
 forward remote LHOST LPORT RPORT   # one per --forward-remote
@@ -176,12 +179,12 @@ forward remote LHOST LPORT RPORT   # one per --forward-remote
 
 | Flag | Expands to | Notes |
 |---|---|---|
-| `--wait N` | `wait N <seconds>` | Wait until at least `N` nodes are online in the hub registry, including deeper hops. |
+| `--wait N` | `wait N <seconds>` | Automation readiness barrier: wait until at least `N` edges are online in the hub registry, including deeper hops. Interactive use can omit it. |
 | `--wait-timeout 30s` | timeout argument for `--wait` | Duration; minimum `1s`. Default `30s`. Requires `--wait`. |
-| `--node <id\|number\|label>` | `topology; enter <node>` | Accepts a numeric node number, stable peer id, or stable label. |
-| `--socks <port>` | `proxy socks <port>` | Requires `--node`. Port `1..65535`. |
-| `--forward-local rhost:rport:lport` | `forward local rhost rport lport` | Repeatable; requires `--node`. |
-| `--forward-remote lhost:lport:rport` | `forward remote lhost lport rport` | Repeatable; requires `--node`. |
+| `--edge <id\|number\|label>` | `topo; enter <edge>` | Accepts a numeric edge number, stable peer id, or stable label. |
+| `--socks <port>` | `proxy socks <port>` | Requires `--edge`. Port `1..65535`. |
+| `--forward-local rhost:rport:lport` | `forward local rhost rport lport` | Repeatable; the hub listens, the edge selected by `--edge` is the egress. |
+| `--forward-remote lhost:lport:rport` | `forward remote lhost lport rport` | Repeatable; the edge selected by `--edge` listens, the hub is the egress. |
 | `--stay` | — | Keep listeners open after the batch finishes. |
 | `--json` | — | Emit JSONL on stdout. |
 | `--no-banner` | — | Suppress the interactive banner. |
@@ -199,14 +202,14 @@ xproxy edge --listen 0.0.0.0:9999 --passwd 'ChangeMe!'
 
 # Terminal 2: the hub connects, waits for the edge, and starts SOCKS5.
 xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
-  --wait 1 --node 1 --socks 11080 --stay --json
+  --wait 1 --edge 1 --socks 11080 --stay --json
 ```
 
 Equivalent scripted form:
 
 ```bash
 xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
-  -c 'wait 1 30; topology; enter 1; proxy socks 11080' --stay --json
+  -c 'wait 1 30; topo; enter 1; proxy socks 11080' --stay --json
 ```
 
 Drive it:
@@ -224,25 +227,25 @@ xproxy edge --listen 0.0.0.0:9999 --passwd 'ChangeMe!'
 # Terminal 2: edge2 connects to edge1.
 xproxy edge --connect 127.0.0.1:9999 --passwd 'ChangeMe!'
 
-# Terminal 3: the hub connects to edge1, waits for both nodes, selects edge2.
+# Terminal 3: the hub connects to edge1, waits for both edges, selects edge2.
 xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
-  --wait 2 --node 2 --socks 11080 --stay --json
+  --wait 2 --edge 2 --socks 11080 --stay --json
 ```
 
 `--wait 2` waits until both edge1 and the deeper edge2 are online. `enter 2`
-selects the second node; labels such as `edge@127.0.0.1:9999` are also accepted
-by `enter`/`--node`.
+selects the second edge; labels such as `edge@127.0.0.1:9999` are also accepted
+by `enter`/`--edge`.
 
 ### 5.3 `forward local` and `forward remote`
 
 ```bash
 # Hub listens on 18080 and reaches 10.0.0.9:80 through edge 2.
 xproxy hub --listen 0.0.0.0:9999 --passwd 'ChangeMe!' \
-  --wait 2 --node 2 -c 'forward local 10.0.0.9 80 18080' --stay --json
+  --wait 2 --edge 2 -c 'forward local 10.0.0.9 80 18080' --stay --json
 
 # Edge 2 listens on 18081 and tunnels back to 10.0.0.9:80 via the hub.
 xproxy hub --listen 0.0.0.0:9999 --passwd 'ChangeMe!' \
-  --wait 2 --node 2 -c 'forward remote 10.0.0.9 80 18081' --stay --json
+  --wait 2 --edge 2 -c 'forward remote 10.0.0.9 80 18081' --stay --json
 
 curl http://127.0.0.1:18080/
 curl http://127.0.0.1:18081/
@@ -255,15 +258,15 @@ curl http://127.0.0.1:18081/
 
 ```bash
 xproxy hub --listen 0.0.0.0:9999 --passwd 'ChangeMe!' \
-  --wait 1 --node 1 -c 'file push ./payload.bin /tmp/payload.bin; file pull /etc/hostname ./hostname' --json
+  --wait 1 --edge 1 -c 'file push ./payload.bin /tmp/payload.bin; file pull /etc/hostname ./hostname' --json
 ```
 
 ### 5.5 JSONL request/response
 
 ```bash
 printf '%s\n' \
-  '{"v":1,"id":"1","type":"request","cmd":"topology"}' \
-  '{"v":1,"id":"2","type":"request","cmd":"enter","args":{"node":1}}' \
+  '{"v":1,"id":"1","type":"request","cmd":"topo"}' \
+  '{"v":1,"id":"2","type":"request","cmd":"enter","args":{"edge":1}}' \
   '{"v":1,"id":"3","type":"request","cmd":"proxy socks","args":{"listen":"127.0.0.1:11080"}}' \
   '{"v":1,"id":"4","type":"request","cmd":"exit"}' \
 | xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!' --json --stay
@@ -356,8 +359,8 @@ def run_session(commands, *, listen="127.0.0.1:9999", passwd="ChangeMe!"):
 
 if __name__ == "__main__":
     for data in run_session([
-        ("topology", {}),
-        ("enter", {"node": 1}),
+        ("topo", {}),
+        ("enter", {"edge": 1}),
         ("proxy socks", {"listen": "127.0.0.1:11080"}),
     ]):
         print(json.dumps(data))
@@ -375,7 +378,7 @@ import time
 def socks(port=11080, listen="127.0.0.1:9999", passwd="ChangeMe!"):
     proc = subprocess.Popen(
         ["xproxy", "hub", "--connect", listen, "--passwd", passwd,
-         "--wait", "1", "--node", "1", "--socks", str(port),
+         "--wait", "1", "--edge", "1", "--socks", str(port),
          "--stay", "--json"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -397,14 +400,14 @@ def socks(port=11080, listen="127.0.0.1:9999", passwd="ChangeMe!"):
 ```bash
 set -euo pipefail
 xproxy hub --listen 127.0.0.1:19999 --passwd 'ChangeMe!' \
-  --wait 1 --node 1 --socks 11080 --stay --json
+  --wait 1 --edge 1 --socks 11080 --stay --json
 ```
 
 ### 7.2 Collect only failures with jq
 
 ```bash
 xproxy hub --listen 0.0.0.0:9999 --passwd 'ChangeMe!' \
-  --wait 1 --node 1 --socks 11080 --stay --json \
+  --wait 1 --edge 1 --socks 11080 --stay --json \
   | jq -c 'select(.ok == false)'
 ```
 
@@ -414,7 +417,7 @@ xproxy hub --listen 0.0.0.0:9999 --passwd 'ChangeMe!' \
 cat > ops.txt <<'EOF'
 # comments and blank lines are ignored
 wait 2 30
-topology
+topo
 enter 2
 proxy socks 11080
 forward local 10.0.0.9 80 18080
@@ -424,21 +427,24 @@ EOF
 xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!' --script ops.txt --stay --json
 ```
 
-### 7.4 Wait for a remote node
+### 7.4 Wait for a remote edge
 
-`--wait N` counts online nodes in the hub registry, including nodes behind an
-edge. For a two-hop tree, wait for both nodes then select the deep node:
+`--wait` is an automation readiness barrier, not a proxy feature. Interactive
+users can skip it and run `topo`/`enter` after the edge appears. Scripts use it
+to avoid the startup race. `--wait N` counts online edges in the hub registry,
+including edges behind an edge. For a two-hop tree, wait for both edges then
+select the deep edge:
 
 ```bash
 xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
-  --wait 2 --node 2 --socks 11080 --stay --json
+  --wait 2 --edge 2 --socks 11080 --stay --json
 ```
 
-For explicit control, `wait 2 60; topology; enter 2` has the same effect.
+For explicit control, `wait 2 60; topo; enter 2` has the same effect.
 
 ### 7.5 Reconnect behavior
 
-A dropped link prunes its node subtree and destroys related sessions, then
+A dropped link prunes its edge subtree and destroys related sessions, then
 triggers a topology resync. Restarting an edge with the same stable label
 recovers label-pinned SOCKS/forward-local selection and re-arms forward-remote
 listeners; it does not migrate in-flight application streams.
@@ -470,8 +476,8 @@ any assertion fails. It tears the compose project down on exit unless `KEEP=1`.
 
 | Symptom | Cause / fix |
 |---|---|
-| `unknown node` | Run `topology` after the node connects, or use `--wait`. |
-| `not_connected` | The selected node dropped; re-run `topology` and `enter`. |
+| `unknown edge` | Run `topo` after the edge connects, or use `--wait`. |
+| `not_connected` | The selected edge dropped; re-run `topo` and `enter`. |
 | `timeout` | Increase `--wait-timeout` or check that the edge uses the same `--passwd`. |
 | `auth_failed` | Hub and edge passwords differ. |
 | No JSON output | `--json` must be on the same `xproxy hub` or `xproxy ctl` command. |

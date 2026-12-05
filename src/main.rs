@@ -36,9 +36,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Start the hub (control node) and its control shell.
+    /// Start the hub and its control shell.
     Hub(HubArgs),
-    /// Start an edge node.
+    /// Start an edge.
     Edge(EdgeArgs),
     /// Utility commands (port-reuse).
     Ctl(xproxy::ctl::Args),
@@ -77,16 +77,16 @@ struct HubArgs {
     /// Do not print the interactive banner.
     #[arg(long = "no-banner")]
     no_banner: bool,
-    /// Wait until at least N nodes are connected (shorthand for `wait N`).
+    /// Wait until at least N edges are connected (shorthand for `wait N`).
     #[arg(long, value_name = "N")]
     wait: Option<usize>,
     /// Timeout for --wait, e.g. 30s (minimum 1s).
     #[arg(long = "wait-timeout", value_name = "DURATION", default_value = "30s", value_parser = parse_duration)]
     wait_timeout: Duration,
-    /// Select a node by number or id (shorthand for `enter`).
-    #[arg(long, value_name = "id|number")]
+    /// Select an edge by id, number or label (shorthand for `enter`).
+    #[arg(long = "edge", value_name = "id|number|label")]
     node: Option<String>,
-    /// Start SOCKS5 on this port for --node (shorthand for `proxy socks`).
+    /// Start SOCKS5 on this port for --edge (shorthand for `proxy socks`).
     #[arg(long, value_name = "port", value_parser = clap::value_parser!(u16).range(1..))]
     socks: Option<u16>,
     /// Forward a hub listener to rhost:rport (shorthand `forward local`).

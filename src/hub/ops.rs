@@ -183,7 +183,7 @@ impl NodeOps for HubNodeOps {
             }
             other => ack_err(
                 ctx.req,
-                format!("hub context does not accept {other:?} opens; select a node"),
+                format!("hub context does not accept {other:?} opens; select an edge"),
             ),
         }
     }

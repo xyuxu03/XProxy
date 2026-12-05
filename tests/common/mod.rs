@@ -57,12 +57,12 @@ pub async fn read_until_ready(reader: &mut BufReader<ChildStdout>) -> Result<Rea
 
         let cmd = value["cmd"].as_str().unwrap_or_default();
         let ok = value["ok"].as_bool().unwrap_or(false);
-        if !ok && matches!(cmd, "wait" | "topology" | "enter" | "proxy socks") {
+        if !ok && matches!(cmd, "wait" | "topo" | "topology" | "enter" | "proxy socks") {
             return Err(format!("{cmd} failed: {value}"));
         }
         match cmd {
             "wait" => state.wait_ok = ok,
-            "topology" => state.topology_ok = ok,
+            "topo" | "topology" => state.topology_ok = ok,
             "enter" => state.enter_ok = ok,
             "proxy socks" => state.socks_ok = ok,
             _ => {}

@@ -86,14 +86,14 @@ Close{stream_id, reason}
 ## 5. Agent 控制面（JSONL）
 
 ```json
-{"v":1,"id":"a1","type":"request","cmd":"proxy socks","args":{"listen":"127.0.0.1:1080","node":1}}
+{"v":1,"id":"a1","type":"request","cmd":"proxy socks","args":{"listen":"127.0.0.1:1080","edge":1}}
 {"v":1,"id":"a1","type":"result","cmd":"proxy socks","ok":true,"data":{"tunnel_id":"t1","listen":"127.0.0.1:1080"}}
-{"v":1,"type":"event","event":"node.online","data":{"node":1,"addr":"10.0.0.11:51234"}}
+{"v":1,"type":"event","event":"edge.online","data":{"edge":1,"addr":"10.0.0.11:51234"}}
 ```
 
 - 启动先发 `hello`，监听就绪发 `event:ready`；`--json` 时 stdout 只含 JSONL，人类日志走 stderr。
 - TTY、`-c/--script`、JSONL 共用同一 `Command` 与 `Executor`。
-- shorthand：`--wait N --node 1 --socks 1080 --stay --json` → `wait; topology; enter; proxy socks`。
+- shorthand：`--wait N --edge 1 --socks 1080 --stay --json` → `wait; topo; enter; proxy socks`。
   长隧道（socks/forward/bind/ssh）必须 `--stay`，否则返回用法错误。
 
 ### 退出码
@@ -106,12 +106,12 @@ Close{stream_id, reason}
 | 4 | 超时 |
 | 5 | 协议版本不匹配 |
 | 6 | 传输拨号/监听失败 |
-| 7 | 节点或隧道不存在、离线 |
+| 7 | edge 或隧道不存在、离线 |
 | 130 / 143 | SIGINT / SIGTERM |
 
 ## 6. 命令清单
 
-`topology`、`wait`、`enter`、`leave`、`show`、`label`、`bind`、`dial`、`ssh`、`exec`、
+`topo`（别名 `topology`）、`wait`、`enter`、`leave`、`show`、`label`、`bind`、`dial`、`ssh`、`exec`、
 `file push`、`file pull`、`proxy socks`、`forward local`、`forward remote`、
 `tunnel list`、`tunnel close`、`help`、`exit`。
 

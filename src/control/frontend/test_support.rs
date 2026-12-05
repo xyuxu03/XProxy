@@ -21,7 +21,7 @@ impl Backend for Mock {
     async fn topology(&self) -> Result<Value, ControlError> {
         Ok(serde_json::json!({
             "root": "root",
-            "nodes": [{"number": 1, "id": "peer-1", "online": true, "description": "edge"}]
+            "entries": [{"number": 1, "id": "peer-1", "online": true, "description": "edge", "role": "edge"}]
         }))
     }
 
@@ -29,7 +29,7 @@ impl Backend for Mock {
         if node == NodeRef::Number(9) {
             return Err(ControlError::unknown_node("9"));
         }
-        Ok(serde_json::json!({"node": 1, "id": "peer-1"}))
+        Ok(serde_json::json!({"number": 1, "id": "peer-1", "label": null, "online": true}))
     }
 
     async fn label(&self, _op: LabelOp) -> Result<Value, ControlError> {

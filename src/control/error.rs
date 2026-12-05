@@ -22,7 +22,7 @@ pub const EXIT_TIMEOUT: i32 = 4;
 pub const EXIT_PROTOCOL: i32 = 5;
 /// Transport dial or listen failure.
 pub const EXIT_TRANSPORT: i32 = 6;
-/// Node, tunnel or route not found / offline.
+/// Edge, tunnel or route not found / offline.
 pub const EXIT_NOT_FOUND: i32 = 7;
 /// Interrupted by SIGINT.
 pub const EXIT_SIGINT: i32 = 130;
@@ -36,11 +36,11 @@ pub enum ErrorCode {
     InvalidArgument,
     /// Command name is not in the v3 grammar.
     UnknownCommand,
-    /// Node number or peer id is not in the topology.
+    /// Edge number or peer id is not in the topology.
     UnknownNode,
-    /// Selected node is offline.
+    /// Selected edge is offline.
     NotConnected,
-    /// A node-scoped command ran without `enter`.
+    /// An edge-scoped command ran without `enter`.
     NotSelected,
     /// Tunnel id is not registered.
     UnknownTunnel,
@@ -68,7 +68,7 @@ impl ErrorCode {
         match self {
             Self::InvalidArgument => "invalid_argument",
             Self::UnknownCommand => "unknown_command",
-            Self::UnknownNode => "unknown_node",
+            Self::UnknownNode => "unknown_edge",
             Self::NotConnected => "not_connected",
             Self::NotSelected => "not_selected",
             Self::UnknownTunnel => "unknown_tunnel",
@@ -162,24 +162,24 @@ impl ControlError {
         )
     }
 
-    /// Shorthand for a node that is absent from the topology.
+    /// Shorthand for an edge that is absent from the topology.
     pub fn unknown_node(node: &str) -> Self {
-        Self::new(ErrorCode::UnknownNode, format!("unknown node {node:?}."))
-            .with_hint("run `topology` after the node connects, or use --wait.")
+        Self::new(ErrorCode::UnknownNode, format!("unknown edge {node:?}."))
+            .with_hint("run `topo` after the edge connects, or use --wait.")
     }
 
-    /// Shorthand for an offline node.
+    /// Shorthand for an offline edge.
     pub fn not_connected() -> Self {
-        Self::new(ErrorCode::NotConnected, "the node is disconnected.").retryable()
+        Self::new(ErrorCode::NotConnected, "the edge is disconnected.").retryable()
     }
 
     /// Shorthand for an unselected context.
     pub fn not_selected() -> Self {
         Self::new(
             ErrorCode::NotSelected,
-            "no node selected; run `enter <id>` first.",
+            "no edge selected; run `enter <id>` first.",
         )
-        .with_hint("use `enter <id|number>` after `topology`.")
+        .with_hint("use `enter <id|number|label>` after `topo`.")
     }
 
     /// Shorthand for an unknown tunnel id.

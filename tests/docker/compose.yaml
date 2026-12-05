@@ -71,7 +71,7 @@ services:
       - "2"
       - --wait-timeout
       - "30s"
-      - --node
+      - --edge
       - "edge@edge1:9999"
       - --socks
       - "${SOCKS_PORT:-21080}"

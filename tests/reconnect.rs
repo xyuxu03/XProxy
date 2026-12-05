@@ -76,7 +76,7 @@ async fn read_online_for_label(
 ) -> Result<Value, String> {
     loop {
         let value = read_json_line(reader).await?;
-        if value["type"] != "event" || value["event"] != "node.online" {
+        if value["type"] != "event" || value["event"] != "edge.online" {
             continue;
         }
         if value["data"]["label"] != label {
@@ -233,7 +233,7 @@ async fn single_hop_socks_recovers_after_edge_restart() {
 
         send_request(
             &mut hub_stdin,
-            json!({"v":1,"id":"e1","type":"request","cmd":"enter","args":{"node": edge_label.as_str()}}),
+            json!({"v":1,"id":"e1","type":"request","cmd":"enter","args":{"edge": edge_label.as_str()}}),
         )
         .await?;
         let enter = within(read_result(&mut reader, "e1")).await?;
@@ -277,7 +277,7 @@ async fn single_hop_socks_recovers_after_edge_restart() {
         edge1.kill().await.map_err(|error| format!("kill edge1: {error}"))?;
         edge1.wait().await.map_err(|error| format!("wait edge1: {error}"))?;
 
-        let offline = within(read_event(&mut reader, "node.offline")).await?;
+        let offline = within(read_event(&mut reader, "edge.offline")).await?;
         if offline["data"]["id"] != old_id.as_str() {
             return Err(format!(
                 "offline event does not match the old edge: {offline} old_id={old_id}"
@@ -318,10 +318,10 @@ async fn single_hop_socks_recovers_after_edge_restart() {
         if topology["ok"] != true {
             return Err(format!("topology failed: {topology}"));
         }
-        let node = topology["data"]["nodes"]
+        let node = topology["data"]["entries"]
             .as_array()
-            .and_then(|nodes| {
-                nodes.iter().find(|node| {
+            .and_then(|entries| {
+                entries.iter().find(|node| {
                     node["id"] == new_id.as_str() && node["label"] == edge_label.as_str()
                 })
             })

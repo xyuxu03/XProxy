@@ -1,6 +1,6 @@
-//! Node registry and JSONL events (design-v3 §5: `node.online` etc.).
+//! Edge registry and JSONL events (design-v3 §5: `edge.online` etc.).
 //!
-//! Numbers are assigned on first sight and stay stable for a node id's
+//! Numbers are assigned on first sight and stay stable for an edge id's
 //! lifetime; labels arrive via the transport Hello and ride Sync entries;
 //! online state tracks the authoritative topology snapshot.
 
@@ -13,7 +13,7 @@ use crate::core::{Error, PeerId, Result};
 use crate::hub::state::HubRuntime;
 use crate::wire::session::PeerInfo;
 
-/// Registry row for one known node (hub-side bookkeeping).
+/// Registry row for one known edge (hub-side bookkeeping).
 #[derive(Clone, Debug)]
 pub struct NodeRecord {
     pub num: u32,
@@ -28,14 +28,14 @@ pub struct NodeRecord {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "event", content = "data")]
 pub enum HubEvent {
-    #[serde(rename = "node.online")]
+    #[serde(rename = "edge.online")]
     NodeOnline {
-        node: u32,
+        edge: u32,
         id: String,
         label: Option<String>,
     },
-    #[serde(rename = "node.offline")]
-    NodeOffline { node: u32, id: String },
+    #[serde(rename = "edge.offline")]
+    NodeOffline { edge: u32, id: String },
     #[serde(rename = "topology")]
     Topology { epoch: u64 },
     #[serde(rename = "tunnel.ready")]
@@ -51,8 +51,8 @@ pub enum HubEvent {
 impl HubEvent {
     pub fn name(&self) -> &'static str {
         match self {
-            HubEvent::NodeOnline { .. } => "node.online",
-            HubEvent::NodeOffline { .. } => "node.offline",
+            HubEvent::NodeOnline { .. } => "edge.online",
+            HubEvent::NodeOffline { .. } => "edge.offline",
             HubEvent::Topology { .. } => "topology",
             HubEvent::TunnelReady { .. } => "tunnel.ready",
             HubEvent::TunnelClosed { .. } => "tunnel.closed",
@@ -105,7 +105,7 @@ impl HubRuntime {
         }
         tracing::info!(node = rec.num, peer = %rec.id, label = ?rec.label, "node online");
         let _ = self.inner.events.send(HubEvent::NodeOnline {
-            node: rec.num,
+            edge: rec.num,
             id: rec.id.hex(),
             label: rec.label.clone(),
         });
@@ -155,7 +155,7 @@ impl HubRuntime {
         for (num, id, _) in downs {
             tracing::info!(node = num, peer = %id, "node offline");
             let _ = self.inner.events.send(HubEvent::NodeOffline {
-                node: num,
+                edge: num,
                 id: id.hex(),
             });
         }
@@ -167,7 +167,7 @@ impl HubRuntime {
     /// intermediate edge), so this pass is the sole place that observes
     /// them. Missing live nodes go through the real [`mark_offline`] path
     /// (truthful events, `recovering` tunnels); new or returning nodes —
-    /// including PeerId-changing restarts — emit `node.online` and schedule
+    /// including PeerId-changing restarts — emit `edge.online` and schedule
     /// a rearm for label-matching tunnels as **supervised async work**
     /// (never awaited here: this runs inside the dispatch loop that must
     /// stay free to process the rearm's own OpenAck). Dedupe: nodes that
@@ -239,7 +239,7 @@ impl HubRuntime {
         for rec in came_online {
             tracing::info!(node = rec.num, peer = %rec.id, label = ?rec.label, "node online");
             let _ = self.inner.events.send(HubEvent::NodeOnline {
-                node: rec.num,
+                edge: rec.num,
                 id: rec.id.hex(),
                 label: rec.label.clone(),
             });
@@ -254,7 +254,7 @@ impl HubRuntime {
             .send(HubEvent::Topology { epoch: snap.epoch });
     }
 
-    /// Resolve an operator selector: node number, peer id hex, or label.
+    /// Resolve an operator selector: edge number, peer id hex, or label.
     pub async fn resolve_node_by_str(&self, selector: &str) -> Result<NodeRecord> {
         let nodes = self.inner.nodes.lock().await;
         let trimmed = selector.trim().to_string();
@@ -265,24 +265,24 @@ impl HubRuntime {
             let rec = nodes
                 .values()
                 .find(|r| r.num == num && r.online)
-                .ok_or_else(|| Error::NodeGone(format!("node {num} is offline or unknown")))?;
+                .ok_or_else(|| Error::NodeGone(format!("edge {num} is offline or unknown")))?;
             return Ok(rec.clone());
         }
         if let Ok(id) = trimmed.parse::<PeerId>() {
             let rec = nodes
                 .get(&id)
                 .filter(|r| r.online)
-                .ok_or_else(|| Error::NodeGone(format!("node {selector} is offline or unknown")))?;
+                .ok_or_else(|| Error::NodeGone(format!("edge {selector} is offline or unknown")))?;
             return Ok(rec.clone());
         }
         let rec = nodes
             .values()
             .find(|r| r.online && r.label.as_deref() == Some(trimmed.as_str()))
-            .ok_or_else(|| Error::NodeGone(format!("no online node labeled {selector}")))?;
+            .ok_or_else(|| Error::NodeGone(format!("no online edge labeled {selector}")))?;
         Ok(rec.clone())
     }
 
-    /// Resolve the node a tunnel is pinned to: label first (rebind after
+    /// Resolve the edge a tunnel is pinned to: label first (rebind after
     /// restarts), then by number.
     pub(crate) async fn resolve_tunnel_node(
         &self,
@@ -304,7 +304,7 @@ impl HubRuntime {
             }
         }
         Err(Error::NodeGone(format!(
-            "tunnel node is offline (label {label:?}, number {num})"
+            "tunnel edge is offline (label {label:?}, number {num})"
         )))
     }
 
@@ -360,7 +360,7 @@ impl HubRuntime {
                 return serde_json::json!({
                     "epoch": 0,
                     "root": self.inner.driver.own_id().hex(),
-                    "nodes": [],
+                    "entries": [],
                 });
             }
         };
@@ -379,6 +379,7 @@ impl HubRuntime {
             "label": "hub",
             "description": "",
             "direct": true,
+            "role": "hub",
         })];
         for e in &snap.entries {
             if e.id == self.inner.driver.own_id() {
@@ -392,12 +393,13 @@ impl HubRuntime {
                 "label": rec.and_then(|r| r.label.clone()),
                 "description": rec.map(|r| r.note.clone()).unwrap_or_default(),
                 "direct": e.parent == Some(self.inner.driver.own_id()),
+                "role": "edge",
             }));
         }
         serde_json::json!({
             "epoch": snap.epoch,
             "root": self.inner.driver.own_id().hex(),
-            "nodes": rows,
+            "entries": rows,
         })
     }
 }
@@ -499,7 +501,7 @@ mod transition_tests {
         assert!(!rec.online, "missing node flips offline");
         let mut offline_events = 0;
         while let Ok(ev) = events.try_recv() {
-            if ev.name() == "node.offline" {
+            if ev.name() == "edge.offline" {
                 offline_events += 1;
             }
         }
@@ -520,7 +522,7 @@ mod transition_tests {
         rt.sync_registry_from_topology().await;
         let mut reoffline = 0;
         while let Ok(ev) = events.try_recv() {
-            if ev.name() == "node.offline" {
+            if ev.name() == "edge.offline" {
                 reoffline += 1;
             }
         }
@@ -566,8 +568,8 @@ mod transition_tests {
         let mut late_offline = 0;
         while let Ok(ev) = events.try_recv() {
             match ev.name() {
-                "node.online" => returning_online += 1,
-                "node.offline" => late_offline += 1,
+                "edge.online" => returning_online += 1,
+                "edge.offline" => late_offline += 1,
                 _ => {}
             }
         }

@@ -82,7 +82,7 @@ for run in $(seq 1 "$RUNS"); do
     else
         hub_args=(hub --listen "127.0.0.1:$HPORT" --passwd benchpw $TFLAG --json)
     fi
-    hub_args+=("--wait=$HOPS" --wait-timeout 30s "--node=$HOPS" "--socks=$SPORT" --stay)
+    hub_args+=("--wait=$HOPS" --wait-timeout 30s "--edge=$HOPS" "--socks=$SPORT" --stay)
     if [ "$HOPS" = "2" ]; then
         "$BIN" edge --listen "127.0.0.1:$E1PORT" --passwd benchpw $TFLAG \
             >"$TMPDIR_RUN/edge1.log" 2>&1 &

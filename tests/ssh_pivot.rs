@@ -381,7 +381,7 @@ async fn ssh_pivot_attaches_edge_and_socks_reaches_target() {
             .to_string();
         let node_number = ssh["data"]["number"]
             .as_u64()
-            .ok_or_else(|| format!("ssh pivot missing node number: {ssh}"))?;
+            .ok_or_else(|| format!("ssh pivot missing edge number: {ssh}"))?;
         if ssh["data"]["label"] != edge_label.as_str() {
             return Err(format!(
                 "ssh pivot attached the wrong node label: {ssh} expected {edge_label:?}"
@@ -395,25 +395,25 @@ async fn ssh_pivot_attaches_edge_and_socks_reaches_target() {
         .await?;
         let topology = within(read_result(&mut reader, "t1")).await?;
         if topology["ok"] != true
-            || !topology["data"]["nodes"].as_array().is_some_and(|nodes| {
-                nodes.iter().any(|node| {
+            || !topology["data"]["entries"].as_array().is_some_and(|entries| {
+                entries.iter().any(|node| {
                     node["id"] == node_id.as_str()
                         && node["number"].as_u64() == Some(node_number)
                         && node["label"] == edge_label.as_str()
                 })
             })
         {
-            return Err(format!("ssh-attached node missing from topology: {topology}"));
+            return Err(format!("ssh-attached edge missing from topology: {topology}"));
         }
 
         send_request(
             &mut hub_stdin,
-            json!({"v":1,"id":"e1","type":"request","cmd":"enter","args":{"node": node_id.as_str()}}),
+            json!({"v":1,"id":"e1","type":"request","cmd":"enter","args":{"edge": node_id.as_str()}}),
         )
         .await?;
         let enter = within(read_result(&mut reader, "e1")).await?;
         if enter["ok"] != true || enter["data"]["number"].as_u64() != Some(node_number) {
-            return Err(format!("enter did not select the ssh-attached node: {enter}"));
+            return Err(format!("enter did not select the ssh-attached edge: {enter}"));
         }
 
         send_request(

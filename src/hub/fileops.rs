@@ -372,7 +372,7 @@ impl HubRuntime {
         let node = self
             .current()
             .await
-            .ok_or_else(|| Error::Usage("file push: select a node first".into()))?;
+            .ok_or_else(|| Error::Usage("file push: select an edge first".into()))?;
         let meta = tokio::fs::metadata(&local).await.map_err(Error::Io)?;
         if !meta.is_file() {
             return Err(Error::Usage(format!("{} is not a file", local.display())));
@@ -511,7 +511,7 @@ impl HubRuntime {
         let node = self
             .current()
             .await
-            .ok_or_else(|| Error::Usage("file pull: select a node first".into()))?;
+            .ok_or_else(|| Error::Usage("file pull: select an edge first".into()))?;
         let params = serde_json::json!({
             "path": remote.display().to_string(),
         });

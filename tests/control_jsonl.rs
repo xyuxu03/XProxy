@@ -21,7 +21,7 @@ impl Backend for TestBackend {
     async fn topology(&self) -> Result<Value, ControlError> {
         Ok(json!({
             "root": "root",
-            "nodes": [{"number": 1, "id": "peer-1", "parent": "root", "direct": true, "online": true}]
+            "entries": [{"number": 1, "id": "peer-1", "parent": "root", "direct": true, "online": true, "role": "edge"}]
         }))
     }
 
@@ -29,7 +29,7 @@ impl Backend for TestBackend {
         if node == NodeRef::Number(9) {
             return Err(ControlError::unknown_node("9"));
         }
-        Ok(json!({"node": 1, "id": "peer-1"}))
+        Ok(json!({"number": 1, "id": "peer-1", "label": null, "online": true}))
     }
 
     async fn proxy_socks(
@@ -65,7 +65,7 @@ async fn jsonl_hello_and_results_are_contract_shaped() {
     };
     let exec = executor(options);
     let input = br#"{"v":1,"id":"a1","type":"request","cmd":"topology"}
-{"v":1,"id":"a2","type":"request","cmd":"proxy socks","args":{"listen":"127.0.0.1:1080","node":1}}
+{"v":1,"id":"a2","type":"request","cmd":"proxy socks","args":{"listen":"127.0.0.1:1080","edge":1}}
 {"v":1,"id":"a3","type":"request","cmd":"exit"}
 "#;
     let mut out = Vec::new();
@@ -80,7 +80,7 @@ async fn jsonl_hello_and_results_are_contract_shaped() {
 
     assert_eq!(lines[1]["id"], "a1");
     assert_eq!(lines[1]["type"], "result");
-    assert_eq!(lines[1]["cmd"], "topology");
+    assert_eq!(lines[1]["cmd"], "topo");
     assert_eq!(lines[1]["ok"], true);
     assert_eq!(lines[1]["data"]["root"], "root");
 
@@ -103,7 +103,7 @@ async fn jsonl_error_keeps_correlation_id_and_exit_code() {
         ..ControlOptions::default()
     };
     let exec = executor(options);
-    let input = br#"{"v":1,"id":"bad","type":"request","cmd":"enter","args":{"node":9}}
+    let input = br#"{"v":1,"id":"bad","type":"request","cmd":"enter","args":{"edge":9}}
 "#;
     let mut out = Vec::new();
     let code = run_jsonl(&exec, &input[..], &mut out).await;
@@ -115,7 +115,7 @@ async fn jsonl_error_keeps_correlation_id_and_exit_code() {
     let result = lines.last().unwrap();
     assert_eq!(result["id"], "bad");
     assert_eq!(result["ok"], false);
-    assert_eq!(result["error"]["code"], "unknown_node");
+    assert_eq!(result["error"]["code"], "unknown_edge");
     assert!(result.get("data").is_none());
 }
 
@@ -164,7 +164,7 @@ async fn shorthand_expands_in_contract_order() {
     };
     assert_eq!(
         options.shorthand_commands(),
-        vec!["wait 1 30", "topology", "enter 2", "proxy socks 11080"]
+        vec!["wait 1 30", "topo", "enter 2", "proxy socks 11080"]
     );
 }
 

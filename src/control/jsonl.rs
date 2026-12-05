@@ -7,7 +7,7 @@
 //! ```text
 //! request  {"v":1,"id":"a1","type":"request","cmd":"proxy socks","args":{...}}
 //! result   {"v":1,"id":"a1","type":"result","cmd":"proxy socks","ok":true,"data":{...}}
-//! event    {"v":1,"type":"event","event":"node.online","data":{...}}
+//! event    {"v":1,"type":"event","event":"edge.online","data":{...}}
 //! ```
 //!
 //! With `--json`, stdout carries JSONL only; human output and logs go to stderr.
@@ -29,7 +29,7 @@ pub struct EventLine<'a> {
     pub v: u8,
     /// Always `"event"`.
     pub r#type: &'static str,
-    /// Event name, e.g. `hello`, `ready`, `node.online`.
+    /// Event name, e.g. `hello`, `ready`, `edge.online`.
     pub event: &'a str,
     /// Optional payload.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -106,18 +106,19 @@ pub fn ready(listen: &str) -> EventLine<'static> {
     }
 }
 
-/// Node lifecycle event.
+/// Edge lifecycle event.
 pub fn node_event(event: &'static str, node: u32, addr: &str) -> EventLine<'static> {
     EventLine {
         v: PROTOCOL_VERSION,
         r#type: "event",
         event,
-        data: Some(serde_json::json!({ "node": node, "addr": addr })),
+        data: Some(serde_json::json!({ "edge": node, "addr": addr })),
     }
 }
 
 /// All command names advertised in the `hello` event.
 pub const COMMAND_NAMES: &[&str] = &[
+    "topo",
     "topology",
     "wait",
     "enter",
@@ -212,14 +213,14 @@ mod tests {
 
     #[test]
     fn error_envelope_shape() {
-        let error = ControlError::new(ErrorCode::UnknownNode, "unknown node 9.").retryable();
+        let error = ControlError::new(ErrorCode::UnknownNode, "unknown edge \"9\".").retryable();
         let mut out = Vec::new();
         write_err(&mut out, "a2", "enter", &error).unwrap();
         let value: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(value["ok"], false);
-        assert_eq!(value["error"]["code"], "unknown_node");
+        assert_eq!(value["error"]["code"], "unknown_edge");
         assert_eq!(value["error"]["retryable"], true);
-        assert_eq!(value["error"]["message"], "unknown node 9.");
+        assert_eq!(value["error"]["message"], "unknown edge \"9\".");
         assert!(value.get("data").is_none());
     }
 

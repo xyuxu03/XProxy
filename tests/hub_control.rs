@@ -25,7 +25,7 @@ async fn hub_json_batch_runs_real_topology() {
             "integration-test",
             "--json",
             "-c",
-            "topology",
+            "topo",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -64,15 +64,18 @@ async fn hub_json_batch_runs_real_topology() {
 
     let result = lines
         .iter()
-        .find(|line| line["type"] == "result" && line["cmd"] == "topology")
+        .find(|line| line["type"] == "result" && line["cmd"] == "topo")
         .expect("missing topology result");
     assert_eq!(result["ok"], true);
     let root = result["data"]["root"].as_str().expect("topology root");
     assert_eq!(root.len(), 64);
     assert!(root.chars().all(|ch| ch.is_ascii_hexdigit()));
 
-    let nodes = result["data"]["nodes"].as_array().expect("topology nodes");
+    let nodes = result["data"]["entries"]
+        .as_array()
+        .expect("topology entries");
     assert_eq!(nodes[0]["number"], 0);
     assert_eq!(nodes[0]["id"], root);
     assert_eq!(nodes[0]["label"], "hub");
+    assert_eq!(nodes[0]["role"], "hub");
 }

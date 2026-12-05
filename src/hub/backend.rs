@@ -128,7 +128,7 @@ impl Backend for HubBackend {
         let nodes = self.runtime.wait_nodes(count, timeout).await.map_err(cvt)?;
         Ok(serde_json::json!({
             "count": nodes.len(),
-            "nodes": nodes.iter().map(|n| n.num).collect::<Vec<u32>>(),
+            "edges": nodes.iter().map(|n| n.num).collect::<Vec<u32>>(),
         }))
     }
 
@@ -166,9 +166,11 @@ impl Backend for HubBackend {
     }
 
     async fn label(&self, op: LabelOp) -> Result<Value, ControlError> {
-        let cur = self.runtime.current().await.ok_or_else(|| {
-            ControlError::new(ErrorCode::NotSelected, String::from("select a node first"))
-        })?;
+        let cur = self
+            .runtime
+            .current()
+            .await
+            .ok_or_else(ControlError::not_selected)?;
         let text = match op {
             LabelOp::Show => serde_json::json!({"description": cur.note}),
             LabelOp::Clear => {
@@ -315,7 +317,7 @@ impl Backend for HubBackend {
             "tunnels": list.iter().map(|t| serde_json::json!({
                 "id": t.id,
                 "kind": t.kind,
-                "node": t.node,
+                "edge": t.node,
                 "detail": t.describe(),
                 "recovering": t.recovering,
             })).collect::<Vec<_>>(),
@@ -395,11 +397,11 @@ mod tests {
             })
             .await;
         let event = next(&backend).await;
-        assert_eq!(event.event, "node.online");
+        assert_eq!(event.event, "edge.online");
         assert_eq!(
             event.data,
             serde_json::json!({
-                "node": 1,
+                "edge": 1,
                 "id": peer_id.hex(),
                 "label": "edge-a",
             })
@@ -409,10 +411,10 @@ mod tests {
 
         runtime.mark_offline(&[peer_id]).await;
         let event = next(&backend).await;
-        assert_eq!(event.event, "node.offline");
+        assert_eq!(event.event, "edge.offline");
         assert_eq!(
             event.data,
-            serde_json::json!({"node": 1, "id": peer_id.hex()})
+            serde_json::json!({"edge": 1, "id": peer_id.hex()})
         );
 
         runtime.sync_registry_from_topology().await;
@@ -453,7 +455,7 @@ mod tests {
         let (tx, mut rx) = broadcast::channel::<HubEvent>(1);
         tx.send(HubEvent::Topology { epoch: 1 }).unwrap();
         tx.send(HubEvent::NodeOffline {
-            node: 2,
+            edge: 2,
             id: "peer-2".into(),
         })
         .unwrap();
@@ -463,8 +465,8 @@ mod tests {
                 .await
                 .expect("lagged stream must continue")
                 .expect("event stream closed");
-        assert_eq!(event.event, "node.offline");
-        assert_eq!(event.data, serde_json::json!({"node": 2, "id": "peer-2"}));
+        assert_eq!(event.event, "edge.offline");
+        assert_eq!(event.data, serde_json::json!({"edge": 2, "id": "peer-2"}));
     }
 
     #[tokio::test]
