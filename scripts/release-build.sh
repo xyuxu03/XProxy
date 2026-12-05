@@ -57,6 +57,38 @@ else
     exit 1
 fi
 
+if ! command -v rustc >/dev/null 2>&1; then
+    echo "FAIL: rustc not found on PATH" >&2
+    exit 1
+fi
+
+# Read the expected version from Cargo's own metadata instead of executing a
+# cross-compiled artifact (which cannot run on the build host).
+CARGO_METADATA="$("${CARGO_BIN}" metadata --no-deps --format-version 1)"
+EXPECTED_VERSION="$(
+    printf '%s\n' "${CARGO_METADATA}" \
+        | grep -o '"version":"[^"]*"' \
+        | head -n 1 \
+        | cut -d'"' -f4 \
+        || true
+)"
+if [[ -z "${EXPECTED_VERSION}" ]]; then
+    echo "FAIL: could not determine the Cargo package version" >&2
+    exit 1
+fi
+
+HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+if [[ -z "${HOST_TRIPLE}" ]]; then
+    echo "FAIL: could not determine the host target" >&2
+    exit 1
+fi
+HOST_ARCH="${HOST_TRIPLE%%-*}"
+TARGET_ARCH="${TARGET%%-*}"
+HOST_OS="${HOST_TRIPLE#*-*-}"
+HOST_OS="${HOST_OS%%-*}"
+TARGET_OS="${TARGET#*-*-}"
+TARGET_OS="${TARGET_OS%%-*}"
+
 # Append to (not overwrite) anything the caller requested, so extra flags
 # from CI or the environment keep working.
 export RUSTFLAGS="${RUSTFLAGS:-} ${REMAP_FLAGS[*]}"
@@ -103,7 +135,21 @@ fi
 echo "PASS: no workspace, cargo-registry or /home/<user> paths in the binary"
 
 echo "==> xproxy version"
-"${BIN}" version
+if [[ "${TARGET_ARCH}" == "${HOST_ARCH}" && "${TARGET_OS}" == "${HOST_OS}" ]]; then
+    version_output=""
+    if ! version_output="$("${BIN}" version 2>&1)"; then
+        echo "FAIL: ${TARGET} xproxy version failed: ${version_output}" >&2
+        exit 1
+    fi
+    expected_output="xproxy ${EXPECTED_VERSION}"
+    if [[ "${version_output}" != "${expected_output}" ]]; then
+        echo "FAIL: ${TARGET} xproxy version output '${version_output}' != '${expected_output}'" >&2
+        exit 1
+    fi
+    echo "PASS: ${version_output}"
+else
+    echo "SKIP: ${TARGET} is not runnable on ${HOST_TRIPLE}; expected output: xproxy ${EXPECTED_VERSION}"
+fi
 
 echo "==> static link check"
 if readelf -l "${BIN}" 2>/dev/null | grep -q '\[Requesting program interpreter'; then

@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
 IMAGE="${1:-xproxy-docker-test-edge1:latest}"
-TMP_DIR="$(mktemp -d /tmp/opencode/xproxy-static-check.XXXXXX)"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/xproxy-static-check.XXXXXX")"
 CID=""
 
 cleanup() {
