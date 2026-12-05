@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -105,4 +106,105 @@ pub async fn stop_all(hub: &mut Child, edges: &mut [&mut Child], server: JoinHan
     let _ = hub.kill().await;
     let _ = hub.wait().await;
     server.abort();
+}
+
+// ---------------------------------------------------------------------------
+// real --decoy-backend helpers
+
+#[derive(Debug)]
+pub struct RecordedRequest {
+    pub head: String,
+    pub body: Vec<u8>,
+}
+
+pub type Responder = Arc<dyn Fn(&RecordedRequest) -> Vec<u8> + Send + Sync>;
+
+/// A loopback HTTP origin for the decoy backend: one connection per request,
+/// records every request (head + body) and answers via `responder`.
+pub async fn spawn_decoy_backend(
+    responder: Responder,
+) -> (u16, Arc<Mutex<Vec<RecordedRequest>>>, JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind decoy backend");
+    let port = listener.local_addr().expect("backend address").port();
+    let recorded: Arc<Mutex<Vec<RecordedRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&recorded);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let responder = Arc::clone(&responder);
+            let sink = Arc::clone(&sink);
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 1024];
+                let head_end = loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    let n = match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let content_length: usize = head
+                    .lines()
+                    .find(|line| line.to_ascii_lowercase().starts_with("content-length:"))
+                    .and_then(|line| line.split(':').nth(1))
+                    .and_then(|value| value.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut body = buf[head_end..].to_vec();
+                while body.len() < content_length {
+                    let n = match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    body.extend_from_slice(&chunk[..n]);
+                }
+                body.truncate(content_length);
+                let record = RecordedRequest { head, body };
+                let response = responder(&record);
+                // Record before answering so a client that saw the response can
+                // immediately assert on the recorded request.
+                sink.lock().expect("record lock").push(record);
+                let _ = sock.write_all(&response).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    (port, recorded, server)
+}
+
+/// curl without `--fail`: returns the HTTP status code, the body and the raw
+/// response text (headers included) so error statuses (500/502/413) and
+/// header hygiene can both be asserted.
+pub async fn run_curl_probe(extra: &[&str]) -> Result<(u16, String, String), String> {
+    let mut command = tokio::process::Command::new("curl");
+    command.args(["--silent", "--show-error", "--max-time", "15", "-i"]);
+    command.args(extra);
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        command.stdin(std::process::Stdio::null()).output(),
+    )
+    .await
+    .map_err(|_| "curl timed out".to_string())?
+    .map_err(|error| format!("spawn curl: {error}"))?;
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    let status = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| format!("no HTTP status in curl output: {text:?}"))?;
+    let body = text
+        .split("\r\n\r\n")
+        .nth(1)
+        .unwrap_or_default()
+        .to_string();
+    Ok((status, body, text))
 }
