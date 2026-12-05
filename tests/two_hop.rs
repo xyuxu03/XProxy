@@ -730,7 +730,10 @@ async fn two_hop_exec_returns_real_output_from_deep_edge() {
     #[cfg(unix)]
     let command = format!("printf {expected}");
     #[cfg(windows)]
-    let command = format!("<nul set /p xp={expected}");
+    // The quoted prompt form keeps the trailing `2>&1` (added by the
+    // platform shell) out of the printed text: the marker must arrive
+    // byte-exact.
+    let command = format!("<nul set /p \"xp={expected}\"");
 
     let setup: Result<(), String> = async {
         h.send(json!({

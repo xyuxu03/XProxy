@@ -553,6 +553,25 @@ mod tests {
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    /// A client-reachable twin of a tunnel's bound listener address.
+    ///
+    /// `forward local` binds `0.0.0.0:<port>` (production behaviour, kept
+    /// verbatim in the tunnel detail), but Windows refuses to connect to
+    /// an unspecified address (WSAEADDRNOTAVAIL) where Linux treats it as
+    /// loopback. The test client maps the unspecified bind to its
+    /// loopback twin; the listener itself is untouched.
+    fn reachable(addr: SocketAddr) -> SocketAddr {
+        match addr.ip() {
+            IpAddr::V4(v4) if v4.is_unspecified() => {
+                SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), addr.port())
+            }
+            IpAddr::V6(v6) if v6.is_unspecified() => {
+                SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), addr.port())
+            }
+            other => SocketAddr::new(other, addr.port()),
+        }
+    }
+
     /// The supervised rows of a given kind currently in the hub's table.
     async fn rows_of(rt: &Arc<HubRuntime>, kind: SessionKind) -> Vec<crate::core::SessionView> {
         rt.driver()
@@ -821,7 +840,7 @@ mod tests {
             ))
         };
 
-        let client = tokio::net::TcpStream::connect(bound)
+        let client = tokio::net::TcpStream::connect(reachable(bound))
             .await
             .expect("client connects to the forward-local port");
 
@@ -896,7 +915,7 @@ mod tests {
             })
         };
 
-        let mut client = tokio::net::TcpStream::connect(bound)
+        let mut client = tokio::net::TcpStream::connect(reachable(bound))
             .await
             .expect("client connects");
         let mut drained = Vec::new();

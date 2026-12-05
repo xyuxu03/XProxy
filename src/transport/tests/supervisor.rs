@@ -194,15 +194,24 @@ async fn down_then_failed_reconnect_counts_toward_cap() -> anyhow::Result<()> {
     );
 
     // 3) The reconnect dial is actually attempted and fails → GaveUp{1}.
-    //    No Retrying may appear: cap=1 is hit by the first failed dial.
-    let gave_up = tokio::time::timeout(Duration::from_secs(2), handle.events.recv())
-        .await
-        .expect("GaveUp must arrive promptly")
-        .ok_or_else(|| anyhow::anyhow!("events channel closed before GaveUp"))?;
-    match gave_up {
-        LinkEvent::GaveUp { attempts, .. } => assert_eq!(attempts, 1),
-        other => panic!("expected GaveUp after the failed reconnect dial, got {other:?}"),
-    }
+    //    No other event may appear: cap=1 is hit by the first failed dial,
+    //    so a stray event fails the test immediately. The 10s budget only
+    //    tolerates CI load and platform-specific refused-dial latency —
+    //    every failure path reports the actual event / dial count.
+    let dials = || counter.dials.load(std::sync::atomic::Ordering::SeqCst);
+    let attempts = match tokio::time::timeout(Duration::from_secs(10), handle.events.recv()).await {
+        Ok(Some(LinkEvent::GaveUp { attempts, .. })) => attempts,
+        Ok(Some(other)) => panic!(
+            "expected GaveUp after the failed reconnect dial, got {other:?} (dials so far: {})",
+            dials()
+        ),
+        Ok(None) => panic!(
+            "events channel closed before GaveUp (dials so far: {})",
+            dials()
+        ),
+        Err(_) => panic!("GaveUp not seen within 10s (dials so far: {})", dials()),
+    };
+    assert_eq!(attempts, 1);
     // The reconnect dial was really attempted (initial + reconnect = 2), not
     // skipped by counting the link loss as a failure.
     assert_eq!(

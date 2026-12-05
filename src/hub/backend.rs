@@ -488,8 +488,9 @@ mod tests {
         let snippet = "printf hub-exec-output";
         #[cfg(windows)]
         // Prints without a trailing newline (the `set /p` prompt trick);
-        // the platform shell appends the `2>&1` merge itself.
-        let snippet = "<nul set /p xp=hub-exec-output";
+        // the quoted prompt form keeps the shell-appended ` 2>&1` out of
+        // the printed text, and the platform shell merges stderr itself.
+        let snippet = "<nul set /p \"xp=hub-exec-output\"";
         let output = tokio::time::timeout(Duration::from_secs(10), backend.exec(snippet))
             .await
             .expect("exec timed out")
@@ -517,7 +518,9 @@ mod tests {
         #[cfg(unix)]
         let snippet = "printf hub-exec-nonzero; exit 42";
         #[cfg(windows)]
-        let snippet = "<nul set /p xp=hub-exec-nonzero & exit 42";
+        // `& exit 42` stays outside the prompt quotes: the last command's
+        // exit code is the session status.
+        let snippet = "<nul set /p \"xp=hub-exec-nonzero\" & exit 42";
         let outcome = tokio::time::timeout(Duration::from_secs(10), backend.exec(snippet))
             .await
             .expect("exec timed out")

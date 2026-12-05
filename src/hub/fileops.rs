@@ -1637,7 +1637,10 @@ mod tests {
     }
     #[cfg(windows)]
     fn print_no_newline(text: &str) -> String {
-        format!("<nul set /p xp={text}")
+        // The quoted prompt form keeps the shell-appended `2>&1` (and its
+        // leading space) outside the prompt text: with `set /p xp=...` the
+        // space lands in the prompt, with `set /p "xp=..."` it does not.
+        format!("<nul set /p \"xp={text}\"")
     }
 
     /// Platform snippet that prints `text` (with one newline) and then

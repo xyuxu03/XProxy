@@ -131,17 +131,23 @@ mod tests {
         let statements = split_statements(r#"enter 1; label "a;b"; exit"#);
         assert_eq!(statements, vec!["enter 1", "label \"a;b\"", "exit"]);
         assert_eq!(
-            split_fields(r#"label "a b" c\ d"#).unwrap(),
-            vec!["label", "a b", "c d"]
+            split_fields(r#"label "a b" c d"#).unwrap(),
+            vec!["label", "a b", "c", "d"]
         );
     }
 
     /// Unix keeps the historical POSIX escape: `c\ d` splits into one
     /// backslash-free field, and the trailing-backslash behaviour is
-    /// unchanged. (This pins the cfg split the Windows paths rely on.)
+    /// unchanged. (This pins the cfg split the Windows paths rely on;
+    /// the generic quote/semicolon assertions above stay cross-platform.)
     #[cfg(unix)]
     #[test]
     fn unix_backslash_remains_an_escape() {
+        assert_eq!(
+            split_fields(r#"label "a b" c\ d"#).unwrap(),
+            vec!["label", "a b", "c d"],
+            "quoted fields and the POSIX backslash escape live together"
+        );
         assert_eq!(
             split_fields(r"file push a\ b c:\x").unwrap(),
             vec!["file", "push", "a b", "c:x"]
