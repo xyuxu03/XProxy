@@ -97,6 +97,9 @@ fn parse_proxy_url(url: &str) -> anyhow::Result<ProxyUrl> {
             crate::transport::config::redact_url(url)
         );
     }
+    if port == 0 {
+        bail!("proxy port must be between 1 and 65535");
+    }
 
     Ok(ProxyUrl {
         kind,
@@ -106,6 +109,11 @@ fn parse_proxy_url(url: &str) -> anyhow::Result<ProxyUrl> {
         host,
         port,
     })
+}
+
+/// Validate a proxy URL without exposing the parsed representation.
+pub(crate) fn validate_proxy_url(url: &str) -> anyhow::Result<()> {
+    parse_proxy_url(url).map(|_| ())
 }
 
 /// Dial `host:port` through the configured proxy. Returns a bidirectional
@@ -494,6 +502,7 @@ mod tests {
 
         assert!(parse_proxy_url("ftp://x").is_err());
         assert!(parse_proxy_url("no-scheme").is_err());
+        assert!(parse_proxy_url("http://127.0.0.1:0").is_err());
     }
 
     #[test]

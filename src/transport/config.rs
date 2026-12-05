@@ -137,6 +137,17 @@ impl ProxyConfig {
     pub fn new(url: impl Into<String>) -> Self {
         Self { url: url.into() }
     }
+
+    /// Validate a proxy URL and return the configuration used for dials.
+    ///
+    /// Accepted schemes are `http`, `https`, `socks5` and `socks5h`; userinfo
+    /// is optional. The raw URL is kept for authentication, while its `Debug`
+    /// representation is redacted.
+    pub fn parse(url: impl Into<String>) -> anyhow::Result<Self> {
+        let url = url.into();
+        super::proxy::validate_proxy_url(&url)?;
+        Ok(Self { url })
+    }
 }
 
 /// Redact userinfo (user:password) from a proxy URL for logs, errors and

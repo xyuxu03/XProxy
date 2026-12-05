@@ -54,6 +54,10 @@ struct HubArgs {
     /// Connect to an edge listener, e.g. 10.0.0.5:9999.
     #[arg(long, value_name = "host:port")]
     connect: Option<String>,
+    /// Outbound proxy URL for --connect dials:
+    /// http://, https://, socks5:// or socks5h:// (userinfo optional).
+    #[arg(long, value_name = "URL")]
+    proxy: Option<String>,
     /// Shared password for per-hop Noise authentication.
     #[arg(long, value_name = "password")]
     passwd: Option<String>,
@@ -141,6 +145,10 @@ struct EdgeArgs {
     /// Connect to a hub listener, e.g. 10.0.0.5:9999.
     #[arg(long, value_name = "host:port")]
     connect: Option<String>,
+    /// Outbound proxy URL for --connect dials:
+    /// http://, https://, socks5:// or socks5h:// (userinfo optional).
+    #[arg(long, value_name = "URL")]
+    proxy: Option<String>,
     /// Shared password for per-hop Noise authentication.
     #[arg(long, value_name = "password")]
     passwd: Option<String>,
@@ -187,9 +195,17 @@ async fn run_hub(args: HubArgs) -> i32 {
             return 2;
         }
     };
+    let proxy = match build_proxy_config(args.proxy.as_deref(), args.connect.is_some()) {
+        Ok(proxy) => proxy,
+        Err(error) => {
+            eprintln!("[-] {error}");
+            return 2;
+        }
+    };
     let transport = xproxy::transport::LinkConfig {
         mode,
         tls,
+        proxy,
         ..Default::default()
     };
 
@@ -272,9 +288,17 @@ async fn run_edge(args: EdgeArgs) -> i32 {
             return 2;
         }
     };
+    let proxy = match build_proxy_config(args.proxy.as_deref(), args.connect.is_some()) {
+        Ok(proxy) => proxy,
+        Err(error) => {
+            eprintln!("[-] {error}");
+            return 2;
+        }
+    };
     let transport = xproxy::transport::LinkConfig {
         mode,
         tls,
+        proxy,
         ..Default::default()
     };
 
@@ -442,6 +466,26 @@ fn build_tls_config(
     };
 
     Ok(TlsConfig { client, server })
+}
+
+/// Validate `--proxy` and build the transport proxy config.
+///
+/// `--proxy` only applies to outbound `--connect` dials; a listener-only or
+/// connect-less invocation is a usage error (exit 2). Invalid schemes/URLs are
+/// rejected here, before any listener or dial is opened.
+fn build_proxy_config(
+    raw: Option<&str>,
+    has_connect: bool,
+) -> Result<Option<xproxy::transport::ProxyConfig>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if !has_connect {
+        return Err("--proxy requires --connect (it applies to outbound dials only)".into());
+    }
+    xproxy::transport::ProxyConfig::parse(raw)
+        .map(Some)
+        .map_err(|error| format!("invalid --proxy URL: {error}"))
 }
 
 /// Usage-time sanity check: the file exists, is readable and holds PEM text.
@@ -699,5 +743,55 @@ mod tests {
         assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
         assert!(parse_duration("1d").is_err());
         assert!(parse_duration("").is_err());
+    }
+
+    #[test]
+    fn proxy_cli_requires_connect() {
+        let error = build_proxy_config(Some("http://127.0.0.1:8080"), false).unwrap_err();
+        assert!(error.contains("--connect"), "{error}");
+        assert!(build_proxy_config(None, false).unwrap().is_none());
+        assert!(build_proxy_config(None, true).unwrap().is_none());
+    }
+
+    #[test]
+    fn proxy_cli_accepts_supported_schemes() {
+        for url in [
+            "http://127.0.0.1:8080",
+            "https://proxy.local:3128",
+            "socks5://127.0.0.1:1080",
+            "socks5h://proxy.local:1080",
+            "http://alice:s3cret@proxy.local:8080",
+            "socks5://alice:s3cret@127.0.0.1:1080",
+        ] {
+            let cfg = build_proxy_config(Some(url), true).unwrap().unwrap();
+            assert_eq!(cfg.url, url);
+        }
+    }
+
+    #[test]
+    fn proxy_cli_rejects_bad_urls_without_leaking_credentials() {
+        for url in [
+            "ftp://alice:s3cret@127.0.0.1:8080",
+            "not-a-url",
+            "http://alice:s3cret@:80",
+            "socks5://alice:s3cret@[::1",
+            "http://127.0.0.1:0",
+        ] {
+            let error = build_proxy_config(Some(url), true).unwrap_err();
+            assert!(!error.contains("alice"), "{url}: {error}");
+            assert!(!error.contains("s3cret"), "{url}: {error}");
+        }
+    }
+
+    #[test]
+    fn proxy_cli_debug_is_redacted() {
+        let cfg = build_proxy_config(Some("http://alice:s3cret@proxy.local:3128"), true)
+            .unwrap()
+            .unwrap();
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("alice"), "{debug}");
+        assert!(!debug.contains("s3cret"), "{debug}");
+        assert!(debug.contains("[redacted]"), "{debug}");
+        assert!(debug.contains("proxy.local:3128"), "{debug}");
     }
 }
