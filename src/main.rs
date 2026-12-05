@@ -757,6 +757,7 @@ mod tests {
     fn proxy_cli_accepts_supported_schemes() {
         for url in [
             "http://127.0.0.1:8080",
+            "http://[::1]",
             "https://proxy.local:3128",
             "socks5://127.0.0.1:1080",
             "socks5h://proxy.local:1080",
@@ -776,6 +777,19 @@ mod tests {
             "http://alice:s3cret@:80",
             "socks5://alice:s3cret@[::1",
             "http://127.0.0.1:0",
+            "http://[::1]junk",
+            "http://[::1]junk:80",
+            "http://[not-ipv6]:80",
+            "http://proxy.local/path",
+            "http://proxy.local?query",
+            "http://proxy.local#fragment",
+            "http://proxy.local\\evil:80",
+            "http://proxy local:80",
+            "http://::1:80",
+            "http://alice:s3cret@[::1]junk",
+            "http://alice:s3cret@proxy.local/path",
+            "http://alice:s3cret@proxy.local\\evil:80",
+            "alice:s3cret@ftp://proxy.local:80",
         ] {
             let error = build_proxy_config(Some(url), true).unwrap_err();
             assert!(!error.contains("alice"), "{url}: {error}");

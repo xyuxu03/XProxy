@@ -52,13 +52,25 @@ fn parse_proxy_url(url: &str) -> anyhow::Result<ProxyUrl> {
         "http" => (false, ProxyKind::HttpConnect),
         "https" => (true, ProxyKind::HttpConnect),
         "socks5" | "socks5h" | "socks" => (false, ProxyKind::Socks5),
-        other => bail!("unsupported proxy scheme {other:?} (use http/https/socks5)"),
+        // Never echo the scheme: malformed input can put credentials before
+        // the `://` separator.
+        _ => bail!("unsupported proxy scheme (use http/https/socks5)"),
     };
 
-    // Strip userinfo.
-    let (userinfo, hostport) = match rest.rsplit_once('@') {
+    // A proxy URL has no path, query or fragment: everything after the
+    // authority must be rejected instead of leaking into DNS at runtime.
+    if let Some(index) = rest.find(['/', '?', '#']) {
+        bail!(
+            "proxy URL must not contain a path, query or fragment: {}",
+            crate::transport::config::redact_url(&url[..scheme.len() + 3 + index])
+        );
+    }
+    let authority = rest;
+
+    // Strip userinfo from the authority only.
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
         Some((user, hp)) => (Some(user), hp),
-        None => (None, rest),
+        None => (None, authority),
     };
     let (user, password) = match userinfo {
         Some(info) => match info.split_once(':') {
@@ -78,22 +90,49 @@ fn parse_proxy_url(url: &str) -> anyhow::Result<ProxyUrl> {
         })?;
         let host = &stripped[..close];
         let after = &stripped[close + 1..];
-        let port = after
-            .strip_prefix(':')
-            .map(|p| p.parse::<u16>())
-            .transpose()
-            .context("bad proxy port")?
-            .unwrap_or(80);
+        if !after.is_empty() && !after.starts_with(':') {
+            bail!(
+                "unexpected suffix after bracketed IPv6 literal in proxy URL: {}",
+                crate::transport::config::redact_url(url)
+            );
+        }
+        host.parse::<std::net::Ipv6Addr>().with_context(|| {
+            format!(
+                "invalid IPv6 literal in proxy URL: {}",
+                crate::transport::config::redact_url(url)
+            )
+        })?;
+        let port = if after.is_empty() {
+            80
+        } else {
+            after[1..].parse::<u16>().context("bad proxy port")?
+        };
         (host.to_string(), port)
     } else {
+        // Bare IPv6 literals are not accepted; the bracket form is required.
+        if hostport.matches(':').count() > 1 {
+            bail!(
+                "IPv6 literals in proxy URLs must be bracketed: {}",
+                crate::transport::config::redact_url(url)
+            );
+        }
         match hostport.rsplit_once(':') {
             Some((h, p)) => (h.to_string(), p.parse::<u16>().context("bad proxy port")?),
             None => (hostport.to_string(), 80),
         }
     };
+    let host_has_invalid_char = host
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\' || c == '[' || c == ']');
     if host.is_empty() {
         bail!(
             "proxy URL has empty host: {}",
+            crate::transport::config::redact_url(url)
+        );
+    }
+    if host_has_invalid_char {
+        bail!(
+            "invalid character in proxy host: {}",
             crate::transport::config::redact_url(url)
         );
     }
@@ -500,9 +539,53 @@ mod tests {
         assert!(p.tls_to_proxy);
         assert_eq!((p.host.as_str(), p.port), ("::1", 3128));
 
+        let p = parse_proxy_url("http://[::1]").unwrap();
+        assert_eq!((p.host.as_str(), p.port), ("::1", 80));
+
         assert!(parse_proxy_url("ftp://x").is_err());
         assert!(parse_proxy_url("no-scheme").is_err());
         assert!(parse_proxy_url("http://127.0.0.1:0").is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_proxy_authorities() {
+        for url in [
+            "http://[::1]junk",
+            "http://[::1]junk:80",
+            "http://[::1]:80junk",
+            "http://[not-ipv6]:80",
+            "http://proxy.local/path",
+            "http://proxy.local/",
+            "http://proxy.local?query",
+            "http://proxy.local#fragment",
+            "http://proxy.local:80/path",
+            "http://proxy.local\\evil:80",
+            "http://proxy local:80",
+            "http://proxy.local\n:80",
+            "http://::1:80",
+            "http://proxy.local:80:90",
+        ] {
+            assert!(parse_proxy_url(url).is_err(), "accepted {url:?}");
+        }
+
+        // Malformed authorities must not put credentials into the error.
+        for url in [
+            "http://alice:s3cret@[::1]junk",
+            "http://alice:s3cret@[not-ipv6]:80",
+            "http://alice:s3cret@proxy.local/path",
+            "http://alice:s3cret@proxy.local?query",
+            "http://alice:s3cret@proxy.local#fragment",
+            "http://alice:s3cret@proxy.local\\evil:80",
+            "http://alice:s3cret@proxy local:80",
+            "http://alice:s3cret@:80",
+            "http://alice:s3cret@[::1",
+            "http://alice:s3cret@proxy.local:bad",
+            "alice:s3cret@ftp://proxy.local:80",
+        ] {
+            let error = parse_proxy_url(url).unwrap_err().to_string();
+            assert!(!error.contains("alice"), "{url:?}: {error}");
+            assert!(!error.contains("s3cret"), "{url:?}: {error}");
+        }
     }
 
     #[test]
