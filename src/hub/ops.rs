@@ -113,13 +113,11 @@ impl NodeOps for HubNodeOps {
             }
             // Hub-context exec: run locally, stream stdout/stderr back.
             StreamKind::Exec => {
-                let mut child = match tokio::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(format!("{} 2>&1", open.target))
+                let mut command = crate::platform::process::shell_command(&open.target);
+                command
                     .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .spawn()
-                {
+                    .stdout(std::process::Stdio::piped());
+                let mut child = match crate::platform::process::Child::spawn(command) {
                     Ok(c) => c,
                     Err(e) => return ack_err(ctx.req, format!("spawn failed: {e}")),
                 };
@@ -134,6 +132,14 @@ impl NodeOps for HubNodeOps {
                     cancel,
                 };
                 if let Err(e) = table.insert(rec).await {
+                    // The child already exists: tear its whole tree down
+                    // instead of leaking it behind a refused open.
+                    child
+                        .kill_and_reap(
+                            crate::platform::process::REAP_BOUND,
+                            "hub exec supervision failed",
+                        )
+                        .await;
                     return ack_err(ctx.req, format!("session table: {e}"));
                 }
                 let sid = ctx.req;
@@ -146,8 +152,8 @@ impl NodeOps for HubNodeOps {
                             ok: true,
                             error: None,
                         });
-                        let stdout = child.stdout.take();
-                        let stdin = child.stdin.take();
+                        let stdout = child.take_stdout();
+                        let stdin = child.take_stdin();
                         tokio::spawn(async move {
                             let compat = stream.compat();
                             let (mut sr, mut sw) = tokio::io::split(compat);
@@ -167,9 +173,24 @@ impl NodeOps for HubNodeOps {
                             };
                             tokio::select! {
                                 _ = g.cancelled() => {
-                                    let _ = child.kill().await;
+                                    // Tree kill (process group / Job
+                                    // Object) with a bounded reap.
+                                    child
+                                        .kill_and_reap(
+                                            crate::platform::process::REAP_BOUND,
+                                            "hub exec cancelled",
+                                        )
+                                        .await;
                                 }
-                                _ = work => {}
+                                _ = work => {
+                                    // Natural completion (the copiers end
+                                    // at the tree's stdout EOF): reap the
+                                    // shell and sweep any straggler, same
+                                    // semantics as the edge exec pump.
+                                    let _ = child
+                                        .wait()
+                                        .await;
+                                }
                             }
                             table.cancel(sid, "hub exec done").await.ok();
                         });
@@ -177,6 +198,12 @@ impl NodeOps for HubNodeOps {
                     }
                     Err(e) => {
                         table.cancel(sid, "cannot open data stream").await.ok();
+                        child
+                            .kill_and_reap(
+                                crate::platform::process::REAP_BOUND,
+                                "hub exec data stream failed",
+                            )
+                            .await;
                         ack_err(sid, format!("cannot open data stream: {e}"))
                     }
                 }

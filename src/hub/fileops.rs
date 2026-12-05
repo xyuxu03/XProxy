@@ -40,9 +40,6 @@ pub(crate) const EXEC_OUTPUT_CAP: usize = 8 * 1024 * 1024;
 /// Default bounds for the FilePush completion receipt: the sink must answer
 /// within this after the sender finished, or the push fails (exit 4).
 const PUSH_RECEIPT_TIMEOUT: Duration = Duration::from_secs(30);
-/// Hard upper bound for reaping a killed local child. Never awaits past
-/// this: cleanup must not introduce unbounded waits of its own.
-const EXEC_REAP_BOUND: Duration = Duration::from_secs(1);
 /// Block size for file transfers.
 const FILE_CHUNK: usize = 64 * 1024;
 
@@ -147,28 +144,19 @@ impl HubRuntime {
         }
     }
 
-    /// Bounded local-child cleanup: synchronous kill signal, then a strictly
-    /// time-boxed reap call. The child is dead the moment the kill signal
-    /// lands, so even on a reap miss nothing keeps running — the worst case
-    /// is a zombie the runtime reaps later (logged, never awaited forever).
-    pub(crate) async fn kill_and_reap_bounded(child: &mut tokio::process::Child, why: &str) {
-        // start_kill sends the signal synchronously (no async wait here).
-        if let Err(e) = child.start_kill() {
-            tracing::warn!(error = %e, why, "child kill signal could not be delivered");
-        }
-        match tokio::time::timeout(EXEC_REAP_BOUND, child.wait()).await {
-            Ok(Ok(_status)) => {}
-            Ok(Err(e)) => {
-                tracing::warn!(error = %e, why, "reap failed after kill");
-            }
-            Err(_) => {
-                tracing::warn!(
-                    why,
-                    bound = ?EXEC_REAP_BOUND,
-                    "reap did not finish in time; child is dead, the zombie is left to the runtime"
-                );
-            }
-        }
+    /// Bounded local-child cleanup: whole-tree kill (Unix process group /
+    /// Windows Job Object — see [`crate::platform::process`]), then a
+    /// strictly time-boxed reap. The tree is dead the moment the kill is
+    /// delivered, so even on a reap miss nothing keeps running — the worst
+    /// case is a zombie the runtime reaps later (logged, never awaited
+    /// forever).
+    pub(crate) async fn kill_and_reap_bounded(
+        child: &mut crate::platform::process::Child,
+        why: &str,
+    ) {
+        child
+            .kill_and_reap(crate::platform::process::REAP_BOUND, why)
+            .await;
     }
 
     /// Run a command on the selected node (or the hub itself when no node
@@ -553,24 +541,26 @@ impl HubRuntime {
 /// Collection-style local exec (hub context) under an explicit budget and
 /// output cap.
 ///
-/// On deadline the child is killed (synchronous SIGKILL) and reaped within
-/// [`EXEC_REAP_BOUND`] before returning [`Error::Timeout`]. Read, wait and
+/// On deadline the child's whole tree is killed (see
+/// [`crate::platform::process::REAP_BOUND`]) and reaped within the same
+/// bound before returning [`Error::Timeout`]. Read, wait and
 /// boundary failures take the same bounded kill+reap path — the child can
 /// never continue running after any exit; over-cap output is the same
 /// honest kill+reap path with a cap error. The
 /// [reader](exec_local_with_reader) is a seam so tests can inject
 /// failures into the real cleanup path.
 async fn exec_local_collect(cmd: &str, budget: Duration, cap: usize) -> Result<ExecOutcome> {
-    let mut child = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("{cmd} 2>&1"))
+    let mut command = crate::platform::process::shell_command(cmd);
+    command
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| Error::Transport(format!("spawn: {e}")))?;
+        .stdout(std::process::Stdio::piped());
+    let mut child = match crate::platform::process::Child::spawn(command) {
+        Ok(child) => child,
+        Err(e) => return Err(Error::Transport(format!("spawn: {e}"))),
+    };
     // The piped stdout is the production reader; `empty` covers the
     // (theoretical) no-pipe case.
-    match child.stdout.take() {
+    match child.take_stdout() {
         Some(pipe) => exec_local_with_reader(pipe, &mut child, budget, cap).await,
         None => exec_local_with_reader(tokio::io::empty(), &mut child, budget, cap).await,
     }
@@ -581,7 +571,7 @@ async fn exec_local_collect(cmd: &str, budget: Duration, cap: usize) -> Result<E
 /// bounded kill+reap. The child's real exit status is reported.
 pub(crate) async fn exec_local_with_reader<R>(
     rd: R,
-    child: &mut tokio::process::Child,
+    child: &mut crate::platform::process::Child,
     budget: Duration,
     cap: usize,
 ) -> Result<ExecOutcome>
@@ -1071,7 +1061,10 @@ mod tests {
         let rt = link.rt; // no set_current: hub-context (local) exec path
 
         let marker = format!("never-finishes-{}", std::process::id());
+        #[cfg(unix)]
         let cmd = format!("while :; do :; done # {marker}");
+        #[cfg(windows)]
+        let cmd = "ping -n 30 127.0.0.1".to_string();
         let budget = Duration::from_millis(400);
         let started = Instant::now();
         let res = rt.exec_outcome_with(&cmd, budget, EXEC_OUTPUT_CAP).await;
@@ -1097,6 +1090,85 @@ mod tests {
                 !proc_cmdline_contains(&marker),
                 "the timed-out shell still lives (kill/reap failed)"
             );
+        }
+        let _ = link.session;
+    }
+
+    /// Local `exec` must kill the child's whole process tree, not just the
+    /// shell: a deadline against a snippet that spawns a *grandchild*
+    /// (`sleep` behind an inner `sh`) proves the group/Job cleanup on the
+    /// production collection path. The grandchild is observed running
+    /// before the deadline fires, so the survivor check is meaningful
+    /// rather than vacuously green.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exec_local_deadline_kills_the_whole_process_tree() {
+        let link = testkit::boot_with_executor("edge@treekill").await;
+        let rt = link.rt; // hub-context (local) exec path
+
+        // The grandchild carries the per-run marker in its argv, so /proc
+        // (Linux) reveals any survivor; other platforms still prove the
+        // deadline semantics through the status/elapsed assertions.
+        let marker = format!("987654321.{}", std::process::id());
+        #[cfg(unix)]
+        let cmd = format!("sh -c \"sleep {marker}\"");
+        #[cfg(windows)]
+        let cmd = "cmd /C ping -n 300 127.0.0.1".to_string();
+        let budget = Duration::from_secs(2);
+
+        let started = Instant::now();
+        let task = {
+            let rt = rt.clone();
+            tokio::spawn(async move { rt.exec_outcome_with(&cmd, budget, EXEC_OUTPUT_CAP).await })
+        };
+
+        // Bounded readiness: the grandchild must provably run before the
+        // deadline claims to have killed the whole tree.
+        #[cfg(target_os = "linux")]
+        {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                if proc_cmdline_contains(&marker) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the grandchild never appeared; exec ended before the tree spawned"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        let res = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("exec settles")
+            .expect("task alive");
+        let elapsed = started.elapsed();
+        let err = res.expect_err("local deadline must surface Timeout");
+        assert!(
+            matches!(err, Error::Timeout(_)),
+            "expected Timeout, got {err:?}"
+        );
+        assert_eq!(err.exit_code(), 4);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "exec must not wait for the tree; took {elapsed:?}"
+        );
+
+        // The whole tree must be gone. Reaped stragglers clear /proc within
+        // milliseconds; poll bounded anyway.
+        #[cfg(target_os = "linux")]
+        {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if !proc_cmdline_contains(&marker) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "grandchildren survived the tree kill (marker still alive)"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         }
         let _ = link.session;
     }
@@ -1147,13 +1219,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn exec_local_read_failure_kills_and_reaps() {
         let marker = format!("read-fail-reap-{}", std::process::id());
-        let mut child = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("while :; do :; done # {marker}"))
+        #[cfg(unix)]
+        let snippet = format!("while :; do :; done # {marker}");
+        #[cfg(windows)]
+        let snippet = "ping -n 30 127.0.0.1".to_string();
+        let mut command = crate::platform::process::shell_command(&snippet);
+        command
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn busy-loop shell");
+            .stdout(std::process::Stdio::null());
+        let mut child =
+            crate::platform::process::Child::spawn(command).expect("spawn the busy-loop shell");
 
         let res = exec_local_with_reader(
             FailingReader,
@@ -1482,10 +1557,11 @@ mod tests {
     }
 
     /// A production-faithful framed executor service for one exec session:
-    /// on every `Open{exec}` it runs the REAL command (`sh -c <target>
-    /// 2>&1`), streams the child's output as a DATA frame and terminates
-    /// with the child's REAL status — exactly the behavior of the edge's
-    /// exec pump (data-stream-first ordering included).
+    /// on every `Open{exec}` it runs the REAL command through the
+    /// platform shell (see [`crate::platform::process`]), streams the
+    /// child's output as a DATA frame and terminates with the child's
+    /// REAL status — exactly the behavior of the edge's exec pump
+    /// (data-stream-first ordering included).
     async fn run_framed_exec_service(
         session: crate::wire::session::PeerSession,
         inc_rx: tokio::sync::mpsc::Receiver<crate::wire::session::Incoming>,
@@ -1496,16 +1572,14 @@ mod tests {
             let ControlMsg::Open(open) = inc.env.msg else {
                 continue;
             };
-            let mut child = tokio::process::Command::new("sh")
-                .arg("-c")
-                .arg(format!("{} 2>&1", open.target))
+            let mut command = crate::platform::process::shell_command(&open.target);
+            command
                 .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .spawn()
+                .stdout(std::process::Stdio::piped());
+            let mut child = crate::platform::process::Child::spawn(command)
                 .expect("executor spawns the real command");
             let mut so = child
-                .stdout
-                .take()
+                .take_stdout()
                 .expect("executor pipes the command's stdout");
             let mut buf = Vec::new();
             use tokio::io::AsyncReadExt as _;
@@ -1545,6 +1619,35 @@ mod tests {
         }
     }
 
+    /// Platform snippet that prints `text` (no trailing newline) and exits
+    /// zero: `printf` on Unix, the `set /p` prompt trick on Windows (the
+    /// platform shell appends the `2>&1` merge itself).
+    #[cfg(unix)]
+    fn print_no_newline(text: &str) -> String {
+        format!("printf {text}")
+    }
+    #[cfg(windows)]
+    fn print_no_newline(text: &str) -> String {
+        format!("<nul set /p xp={text}")
+    }
+
+    /// Platform snippet that prints `text` (with one newline) and then
+    /// exits with `code`.
+    #[cfg(unix)]
+    fn print_line_then_exit(text: &str, code: i32) -> String {
+        format!("echo {text}; exit {code}")
+    }
+    #[cfg(windows)]
+    fn print_line_then_exit(text: &str, code: i32) -> String {
+        format!("echo {text}& exit {code}")
+    }
+
+    /// The line ending the platform shell's `echo` emits.
+    #[cfg(unix)]
+    const LINE_ENDING: &str = "\n";
+    #[cfg(windows)]
+    const LINE_ENDING: &str = "\r\n";
+
     /// Framed end states reach the caller as a real [`ExecOutcome`]: a
     /// command that emits a unique marker and exits 42 is a *completed*
     /// operation with exact output and `Exit(42)` — and a zero-status
@@ -1560,14 +1663,14 @@ mod tests {
         let marker = format!("status-marker-{}", std::process::id());
         let outcome = tokio::time::timeout(
             Duration::from_secs(10),
-            rt.exec_outcome(&format!("echo {marker}; exit 42")),
+            rt.exec_outcome(&print_line_then_exit(&marker, 42)),
         )
         .await
         .expect("nonzero exec settles")
         .expect("a nonzero exit is a completed operation, not an error");
         assert_eq!(
             outcome.output,
-            format!("{marker}\n"),
+            format!("{marker}{LINE_ENDING}"),
             "exact framed output, no magic suffixes"
         );
         assert_eq!(
@@ -1579,7 +1682,7 @@ mod tests {
         // Zero-status case on the same real path.
         let zero = tokio::time::timeout(
             Duration::from_secs(10),
-            rt.exec_outcome(&format!("printf {marker}-zero")),
+            rt.exec_outcome(&print_no_newline(&format!("{marker}-zero"))),
         )
         .await
         .expect("zero exec settles")
