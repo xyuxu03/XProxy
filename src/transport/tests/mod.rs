@@ -22,6 +22,7 @@ struct Fixtures {
 
 static FIXTURES: OnceLock<Fixtures> = OnceLock::new();
 
+mod decoy_proxy;
 mod handshake;
 mod proxy_dial;
 mod supervisor;

@@ -1,12 +1,14 @@
 //! Plain-WebSocket end-to-end tests over the real binaries (no TLS yet).
 //!
 //! Covers: single-hop WS SOCKS/curl, two-hop WS SOCKS/curl with the same
-//! topology/deep-node assertions as the TCP tests, and the decoy HTTP backend
-//! answering non-Upgrade probes on a WS listener without leaking a fingerprint.
+//! topology/deep-node assertions as the TCP tests, the decoy HTTP backend
+//! answering non-Upgrade probes on a WS listener without leaking a fingerprint,
+//! and the real `--decoy-backend` reverse proxy coexisting with WS tunnels.
 
 mod common;
 
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
@@ -15,7 +17,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 
-use common::{free_ports, logs, read_json_line, read_until_ready, stop_all};
+use common::{
+    free_ports, logs, read_json_line, read_until_ready, run_curl_probe, spawn_decoy_backend,
+    stop_all,
+};
 
 async fn run_curl(extra: &[&str]) -> Result<String, String> {
     let mut command = Command::new("curl");
@@ -494,5 +499,394 @@ async fn ws_listener_decoy_serves_generic_http() {
     assert!(
         !lower.contains("health"),
         "health endpoint leaked: {text:?}"
+    );
+}
+
+/// A hub WS listener with a real `--decoy-backend`: plain HTTP requests are
+/// reverse-proxied while a SOCKS tunnel runs over the same WS transport at the
+/// same time — the two paths must not interfere.
+#[tokio::test]
+async fn ws_decoy_backend_proxies_http_alongside_socks() {
+    let ports = free_ports(4);
+    let listen_port = ports[0];
+    let socks_port = ports[1];
+    let listen = format!("127.0.0.1:{listen_port}");
+    let socks = socks_port.to_string();
+    let passwd = "ws-decoy-backend-password";
+
+    let socks_body = format!("xproxy-ws-decoy-socks-body-{listen_port}");
+    let (target_port, target_server) = spawn_http_target(socks_body.clone()).await;
+
+    let (backend_port, recorded, backend_server) = spawn_decoy_backend(Arc::new(|req| {
+        let line = req.head.lines().next().unwrap_or_default().to_string();
+        if line.starts_with("GET /live-check") {
+            assert!(line.contains("token=probe"), "query lost: {line}");
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nX-Backend: yes\r\n\r\ndecoy-live".to_vec()
+        } else if line.starts_with("POST /post-me") {
+            let body = String::from_utf8_lossy(&req.body).to_string();
+            assert_eq!(body, "post-body-42", "POST body corrupted: {body:?}");
+            format!(
+                "HTTP/1.1 201 Created\r\nContent-Length: {}\r\n\r\necho:{body}",
+                body.len() + 5
+            )
+            .into_bytes()
+        } else if line.starts_with("GET /boom") {
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 16\r\n\r\nbackend exploded".to_vec()
+        } else {
+            panic!("unexpected decoy request: {line}");
+        }
+    }))
+    .await;
+
+    let base = std::env::temp_dir().join(format!(
+        "xproxy-ws-decoy-backend-{}-{listen_port}",
+        std::process::id()
+    ));
+    let hub_log = base.with_extension("hub.err");
+    let edge_log = base.with_extension("edge.err");
+    let hub_stderr = std::fs::File::create(&hub_log).expect("create hub log");
+    let edge_stderr = std::fs::File::create(&edge_log).expect("create edge log");
+
+    let mut hub = Command::new(env!("CARGO_BIN_EXE_xproxy"))
+        .args([
+            "hub",
+            "--listen",
+            &listen,
+            "--passwd",
+            passwd,
+            "--transport",
+            "ws",
+            "--decoy-backend",
+            &format!("http://127.0.0.1:{backend_port}"),
+            "--json",
+            "--wait",
+            "1",
+            "--wait-timeout",
+            "10s",
+            "--edge",
+            "1",
+            "--socks",
+            &socks,
+            "--stay",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(hub_stderr))
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn xproxy hub");
+    let hub_stdout = hub.stdout.take().expect("hub stdout");
+    let mut reader = BufReader::new(hub_stdout);
+
+    let mut edge = Command::new(env!("CARGO_BIN_EXE_xproxy"))
+        .args([
+            "edge",
+            "--connect",
+            &listen,
+            "--passwd",
+            passwd,
+            "--transport",
+            "ws",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(edge_stderr))
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn xproxy edge");
+
+    let ready = match timeout(Duration::from_secs(30), read_until_ready(&mut reader)).await {
+        Ok(Ok(ready)) => ready,
+        Ok(Err(error)) => {
+            let log_text = logs(&hub_log, &[&edge_log]);
+            stop_all(&mut hub, &mut [&mut edge], target_server).await;
+            backend_server.abort();
+            panic!("hub control failed before SOCKS ready: {error}\n{log_text}");
+        }
+        Err(_) => {
+            let log_text = logs(&hub_log, &[&edge_log]);
+            stop_all(&mut hub, &mut [&mut edge], target_server).await;
+            backend_server.abort();
+            panic!("timed out waiting for SOCKS ready\n{log_text}");
+        }
+    };
+    let socks_addr = format!("127.0.0.1:{socks_port}");
+    assert_eq!(ready.listen, socks_addr);
+
+    let socks_url = format!("http://127.0.0.1:{target_port}/");
+    let decoy_url = format!("http://{listen}/live-check?token=probe");
+    let socks_args = ["--socks5-hostname", &socks_addr, &socks_url];
+    let decoy_args = [&decoy_url as &str];
+    // SOCKS through the WS tunnel and decoy reverse-proxying run concurrently.
+    let (socks_result, decoy_result) = tokio::join!(
+        timeout(Duration::from_secs(20), run_curl(&socks_args)),
+        timeout(Duration::from_secs(20), run_curl(&decoy_args))
+    );
+
+    let post_result = timeout(
+        Duration::from_secs(20),
+        run_curl(&[
+            "--silent",
+            "--show-error",
+            "--max-time",
+            "15",
+            "--request",
+            "POST",
+            "--data-binary",
+            "post-body-42",
+            &format!("http://{listen}/post-me"),
+        ]),
+    )
+    .await
+    .expect("POST curl timed out");
+
+    let (boom_status, boom_body, _) = timeout(
+        Duration::from_secs(20),
+        run_curl_probe(&[&format!("http://{listen}/boom")]),
+    )
+    .await
+    .expect("boom curl timed out")
+    .expect("boom curl failed");
+
+    let (probe_status, _probe_body, probe_text) = timeout(
+        Duration::from_secs(20),
+        run_curl_probe(&["-i", &format!("http://{listen}/live-check?token=probe")]),
+    )
+    .await
+    .expect("probe curl timed out")
+    .expect("probe curl failed");
+
+    let log_text = logs(&hub_log, &[&edge_log]);
+    stop_all(&mut hub, &mut [&mut edge], target_server).await;
+    backend_server.abort();
+    let _ = std::fs::remove_file(&hub_log);
+    let _ = std::fs::remove_file(&edge_log);
+
+    let socks_body_got = socks_result
+        .unwrap_or_else(|error| panic!("socks curl join failed: {error}\n{log_text}"))
+        .unwrap_or_else(|error| panic!("socks curl through ws failed: {error}\n{log_text}"));
+    assert_eq!(socks_body_got, socks_body, "{log_text}");
+
+    let decoy_body = decoy_result
+        .unwrap_or_else(|error| panic!("decoy curl join failed: {error}\n{log_text}"))
+        .unwrap_or_else(|error| panic!("decoy curl failed: {error}\n{log_text}"));
+    assert_eq!(decoy_body, "decoy-live", "{log_text}");
+
+    assert_eq!(
+        post_result.expect("POST decoy curl failed"),
+        "echo:post-body-42",
+        "{log_text}"
+    );
+    assert_eq!(
+        boom_status, 500,
+        "backend error must pass through\n{log_text}"
+    );
+    assert_eq!(boom_body, "backend exploded", "{log_text}");
+
+    assert_eq!(probe_status, 200, "{log_text}");
+    let lower = probe_text.to_ascii_lowercase();
+    assert!(
+        lower.contains("x-backend: yes"),
+        "real backend header missing: {probe_text:?}"
+    );
+    assert!(
+        !lower.contains("welcome"),
+        "static decoy page leaked: {probe_text:?}"
+    );
+    assert!(
+        !lower.contains("xproxy"),
+        "fingerprint leaked: {probe_text:?}"
+    );
+
+    let records = recorded.lock().expect("record lock");
+    assert!(
+        records.len() >= 3,
+        "backend saw too few requests: {}",
+        records.len()
+    );
+    assert!(
+        records.iter().any(|r| r
+            .head
+            .starts_with("GET /live-check?token=probe HTTP/1.1\r\n")),
+        "method/path/query not preserved: {records:?}"
+    );
+    assert!(
+        records
+            .iter()
+            .all(|r| !r.head.to_ascii_lowercase().contains("proxy-authorization")),
+        "hop-by-hop header leaked to the backend"
+    );
+}
+
+/// An edge WS listener with `--decoy-backend`: success paths plus the error
+/// mapping (refused backend → 502, oversized body → 413) over real binaries.
+#[tokio::test]
+async fn edge_decoy_backend_success_and_error_paths() {
+    let ports = free_ports(3);
+    let live_listen = format!("127.0.0.1:{}", ports[0]);
+    let refused_listener = format!("127.0.0.1:{}", ports[1]);
+    let passwd = "edge-decoy-password";
+
+    let (backend_port, recorded, backend_server) = spawn_decoy_backend(Arc::new(|req| {
+        let line = req.head.lines().next().unwrap_or_default().to_string();
+        if line.starts_with("POST /echo") {
+            let body = String::from_utf8_lossy(&req.body).to_string();
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        } else {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfine".to_vec()
+        }
+    }))
+    .await;
+
+    // A port that refuses connections (bound once, then released).
+    let refused_port = {
+        let l = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind refused port");
+        l.local_addr().expect("refused addr").port()
+    };
+
+    let base = std::env::temp_dir().join(format!(
+        "xproxy-edge-decoy-{}-{}",
+        std::process::id(),
+        ports[0]
+    ));
+    let edge_log = base.with_extension("edge.err");
+    let refused_log = base.with_extension("refused.err");
+
+    let mut edge = Command::new(env!("CARGO_BIN_EXE_xproxy"))
+        .args([
+            "edge",
+            "--listen",
+            &live_listen,
+            "--passwd",
+            passwd,
+            "--transport",
+            "ws",
+            "--decoy-backend",
+            &format!("http://127.0.0.1:{backend_port}"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(
+            std::fs::File::create(&edge_log).expect("edge log"),
+        ))
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn edge with decoy backend");
+    let mut edge_refused = Command::new(env!("CARGO_BIN_EXE_xproxy"))
+        .args([
+            "edge",
+            "--listen",
+            &refused_listener,
+            "--passwd",
+            passwd,
+            "--transport",
+            "ws",
+            "--decoy-backend",
+            &format!("http://127.0.0.1:{refused_port}"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(
+            std::fs::File::create(&refused_log).expect("refused log"),
+        ))
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn edge with refused backend");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // GET through the live backend.
+    let get = timeout(
+        Duration::from_secs(20),
+        run_curl_probe(&[&format!("http://{live_listen}/anything?here")]),
+    )
+    .await
+    .expect("GET timed out")
+    .unwrap_or_else(|error| panic!("GET decoy failed: {error}"));
+
+    // POST with a real body.
+    let post = timeout(
+        Duration::from_secs(20),
+        run_curl(&[
+            "--request",
+            "POST",
+            "--data-binary",
+            "edge-post-body",
+            &format!("http://{live_listen}/echo"),
+        ]),
+    )
+    .await
+    .expect("POST timed out");
+
+    // Oversized declared body: answered 413 without the body being read.
+    let oversized = timeout(Duration::from_secs(10), async {
+        let mut raw = TcpStream::connect(&live_listen)
+            .await
+            .expect("connect for 413 probe");
+        raw.write_all(b"POST /big HTTP/1.1\r\nHost: probe\r\nContent-Length: 1048577\r\n\r\n")
+            .await
+            .expect("write oversized head");
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match timeout(Duration::from_secs(5), raw.read(&mut chunk)).await {
+                Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+                Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+            }
+            if buf.len() > 16 * 1024 {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    })
+    .await
+    .expect("413 probe timed out");
+
+    // Refused backend → 502, never a fake success.
+    let refused = timeout(
+        Duration::from_secs(20),
+        run_curl_probe(&[&format!("http://{refused_listener}/down")]),
+    )
+    .await
+    .expect("502 probe timed out")
+    .unwrap_or_else(|error| panic!("502 probe curl failed: {error}"));
+
+    let _ = edge.kill().await;
+    let _ = edge_refused.kill().await;
+    backend_server.abort();
+    let log_text = format!(
+        "{}{}",
+        std::fs::read_to_string(&edge_log).unwrap_or_default(),
+        std::fs::read_to_string(&refused_log).unwrap_or_default()
+    );
+    let _ = std::fs::remove_file(&edge_log);
+    let _ = std::fs::remove_file(&refused_log);
+
+    let (status, body, _) = get;
+    assert_eq!(status, 200, "{log_text}");
+    assert_eq!(body, "fine", "{log_text}");
+    assert_eq!(
+        post.expect("POST decoy failed"),
+        "edge-post-body",
+        "{log_text}"
+    );
+    assert!(
+        oversized.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
+        "oversized body must answer 413, got {oversized:?}"
+    );
+    let (status, body, _) = refused;
+    assert_eq!(status, 502, "refused backend must answer 502\n{log_text}");
+    assert!(
+        !body.to_ascii_lowercase().contains("xproxy"),
+        "fingerprint leaked: {body:?}"
+    );
+    assert!(
+        recorded.lock().expect("record lock").len() >= 2,
+        "{log_text}"
     );
 }

@@ -12,6 +12,7 @@
 
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -27,6 +28,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::transport::config::{DecoyConfig, LinkConfig, PaddingConfig, TransportMode};
+use crate::transport::decoy_proxy::DecoyTimeouts;
 use crate::transport::link::{random_u32, AsyncReadWrite, PrefixedIo};
 
 /// Where to reach a WS/WSS endpoint.
@@ -149,9 +151,31 @@ pub(crate) async fn ws_connect(
 pub(crate) enum WsClassified {
     /// A real WebSocket connection, ready for framing.
     WebSocket(WsIo),
-    /// A non-Upgrade request: the decoy response was served (or the peer went
-    /// away / sent garbage). The connection is finished.
+    /// A non-Upgrade request that must be reverse-proxied to the real decoy
+    /// backend. The accept loop hands it to
+    /// [`crate::transport::decoy_proxy::run_decoy_request`] on its own task,
+    /// under its own accept-concurrency permit, so a slow exchange never
+    /// blocks the next handshake.
+    Spawn(Box<DecoyRequest>),
+    /// A non-Upgrade request: the static decoy response was served (or the
+    /// peer went away / sent garbage). The connection is finished.
     Handled,
+}
+
+/// One accepted non-Upgrade request handed to the decoy reverse proxy.
+pub(crate) struct DecoyRequest {
+    /// The accepted stream; body bytes already read with the head are in
+    /// `remainder` and must not be lost.
+    pub(crate) io: Box<dyn AsyncReadWrite>,
+    pub(crate) peer: SocketAddr,
+    /// Raw request head bytes, through the terminating CRLFCRLF.
+    pub(crate) head: Bytes,
+    /// Already-buffered bytes following the request head (body prefix).
+    pub(crate) remainder: Bytes,
+    pub(crate) decoy: DecoyConfig,
+    /// Snapshot of the owning listener's transport config (dial timeouts).
+    pub(crate) cfg: Arc<LinkConfig>,
+    pub(crate) timeouts: DecoyTimeouts,
 }
 
 /// Inspect an accepted connection: serve the decoy HTTP backend for plain
@@ -159,17 +183,18 @@ pub(crate) enum WsClassified {
 pub(crate) async fn accept_or_decoy(
     mut io: Box<dyn AsyncReadWrite>,
     peer: SocketAddr,
-    cfg: &LinkConfig,
+    cfg: &Arc<LinkConfig>,
 ) -> anyhow::Result<WsClassified> {
-    let Some((raw, head)) = read_request_head(io.as_mut()).await else {
+    let Some((head, remainder, parsed)) = read_request_head(io.as_mut()).await else {
         // Garbage or early EOF: close silently, no response, no fingerprint.
         return Ok(WsClassified::Handled);
     };
-    if is_ws_upgrade(&head) {
-        let prefixed = Box::new(PrefixedIo {
-            prefix: BytesMut::from(raw.as_ref()),
-            io,
-        }) as Box<dyn AsyncReadWrite>;
+    if is_ws_upgrade(&parsed) {
+        // Replay every byte read so far (head + body prefix) so the upgrade
+        // sees the stream exactly as the peer wrote it.
+        let mut prefix = BytesMut::from(head.as_ref());
+        prefix.extend_from_slice(&remainder);
+        let prefixed = Box::new(PrefixedIo { prefix, io }) as Box<dyn AsyncReadWrite>;
         let ws = tokio_tungstenite::accept_hdr_async_with_config(
             prefixed,
             noop_callback,
@@ -184,7 +209,18 @@ pub(crate) async fn accept_or_decoy(
         )));
     }
     if cfg.decoy.enabled {
-        serve_decoy(io, &head, &cfg.decoy).await;
+        if cfg.decoy.backend.is_some() {
+            return Ok(WsClassified::Spawn(Box::new(DecoyRequest {
+                io,
+                peer,
+                head,
+                remainder,
+                decoy: cfg.decoy.clone(),
+                cfg: Arc::clone(cfg),
+                timeouts: DecoyTimeouts::from_config(cfg),
+            })));
+        }
+        serve_decoy(io, &parsed, &cfg.decoy).await;
     }
     Ok(WsClassified::Handled)
 }
@@ -192,17 +228,20 @@ pub(crate) async fn accept_or_decoy(
 type RawHead = (String, Vec<(String, String)>);
 
 /// Read a bounded HTTP request head; `None` when the peer sends garbage,
-/// exceeds the size cap or times out. Returns the raw bytes (for replay into
-/// the WebSocket handshake) and the parsed head.
-async fn read_request_head(io: &mut dyn AsyncReadWrite) -> Option<(Bytes, RawHead)> {
+/// exceeds the size cap or times out. Returns the head bytes, any body bytes
+/// already read with them, and the parsed head.
+async fn read_request_head(io: &mut dyn AsyncReadWrite) -> Option<(Bytes, Bytes, RawHead)> {
     let mut buf = BytesMut::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(pos) = find(&buf, b"\r\n\r\n") {
             let head = buf.split_to(pos + 4).freeze();
+            // Bytes after the head terminator belong to the request body;
+            // they must survive for the decoy reverse proxy.
+            let remainder = buf.split().freeze();
             let parsed = parse_head(&head)?;
-            return Some((head, parsed));
+            return Some((head, remainder, parsed));
         }
         if buf.len() > 16 * 1024 {
             return None;

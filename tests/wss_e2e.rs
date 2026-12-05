@@ -10,6 +10,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
@@ -17,7 +18,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 
-use common::{free_ports, logs, read_json_line, read_until_ready, stop_all};
+use common::{
+    free_ports, logs, read_json_line, read_until_ready, run_curl_probe, spawn_decoy_backend,
+    stop_all,
+};
 
 /// Tests inside one binary run concurrently; serialize the port-claim +
 /// child-spawn + listener-ready phase so `free_ports` choices never collide.
@@ -304,6 +308,165 @@ async fn wss_decoy_https_on_listener() {
     assert!(
         !decoy.to_ascii_lowercase().contains("xproxy"),
         "fingerprint leaked through decoy: {decoy:?}"
+    );
+}
+
+/// A WSS listener with a real `--decoy-backend`: plain HTTPS requests are
+/// reverse-proxied through TLS while a SOCKS tunnel runs over WSS at the same
+/// time, and no product fingerprint appears anywhere.
+#[tokio::test]
+async fn wss_decoy_backend_proxies_https_alongside_socks() {
+    let _gate = SETUP_GATE.lock().await; // serialize all wss tests
+    let ports = free_ports(4);
+    let listen_port = ports[0];
+    let socks_port = ports[1];
+    let listen = format!("127.0.0.1:{listen_port}");
+    let socks_addr = format!("127.0.0.1:{socks_port}");
+    let passwd = "wss-decoy-backend-password";
+
+    let socks_body = format!("xproxy-wss-decoy-socks-{listen_port}");
+    let (target_port, target_server) = spawn_http_target(socks_body.clone()).await;
+
+    let (backend_port, recorded, backend_server) = spawn_decoy_backend(Arc::new(|req| {
+        let line = req.head.lines().next().unwrap_or_default().to_string();
+        assert!(
+            line.starts_with("GET /live-check"),
+            "unexpected decoy request: {line}"
+        );
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 15\r\nX-Backend: yes\r\n\r\nwss-decoy-live".to_vec()
+    }))
+    .await;
+
+    let base = std::env::temp_dir().join(format!(
+        "xproxy-wss-decoy-backend-{}-{listen_port}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let (ca, cert, key) = copy_fixtures(&base).expect("copy fixtures");
+
+    let hub_log = base.with_extension("hub.err");
+    let edge_log = base.with_extension("edge.err");
+    let hub_stderr = std::fs::File::create(&hub_log).expect("create hub log");
+    let edge_stderr = std::fs::File::create(&edge_log).expect("create edge log");
+
+    let mut hub = Command::new(env!("CARGO_BIN_EXE_xproxy"))
+        .args([
+            "hub",
+            "--listen",
+            &listen,
+            "--passwd",
+            passwd,
+            "--transport",
+            "wss",
+            "--tls-cert",
+        ])
+        .arg(&cert)
+        .args(["--tls-key"])
+        .arg(&key)
+        .args([
+            "--decoy-backend",
+            &format!("http://127.0.0.1:{backend_port}"),
+            "--json",
+            "--wait",
+            "1",
+            "--wait-timeout",
+            "10s",
+            "--edge",
+            "1",
+            "--socks",
+            &socks_port.to_string(),
+            "--stay",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(hub_stderr))
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn xproxy hub");
+    let hub_stdout = hub.stdout.take().expect("hub stdout");
+    let mut reader = BufReader::new(hub_stdout);
+
+    let mut edge = Command::new(env!("CARGO_BIN_EXE_xproxy"))
+        .args([
+            "edge",
+            "--connect",
+            &listen,
+            "--passwd",
+            passwd,
+            "--transport",
+            "wss",
+            "--tls-ca",
+        ])
+        .arg(&ca)
+        .args(["--tls-server-name", "localhost"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(edge_stderr))
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn xproxy edge");
+
+    let ready = match timeout(Duration::from_secs(60), read_until_ready(&mut reader)).await {
+        Ok(Ok(ready)) => ready,
+        Ok(Err(error)) => {
+            let log_text = logs(&hub_log, &[&edge_log]);
+            stop_all(&mut hub, &mut [&mut edge], target_server).await;
+            backend_server.abort();
+            let _ = std::fs::remove_dir_all(&base);
+            panic!("hub control failed before SOCKS ready: {error}\n{log_text}");
+        }
+        Err(_) => {
+            let log_text = logs(&hub_log, &[&edge_log]);
+            stop_all(&mut hub, &mut [&mut edge], target_server).await;
+            backend_server.abort();
+            let _ = std::fs::remove_dir_all(&base);
+            panic!("timed out waiting for SOCKS ready\n{log_text}");
+        }
+    };
+    assert_eq!(ready.listen, socks_addr);
+
+    let socks_url = format!("http://127.0.0.1:{target_port}/");
+    let decoy_url = format!("https://{listen}/live-check?q=wss");
+    let socks_args = ["--socks5-hostname", &socks_addr, &socks_url];
+    let decoy_args = ["--insecure", &decoy_url as &str];
+    // SOCKS through the WSS tunnel and HTTPS decoy proxying run concurrently.
+    let (socks_result, decoy_result) = tokio::join!(
+        timeout(Duration::from_secs(20), run_curl(&socks_args)),
+        timeout(Duration::from_secs(20), run_curl_probe(&decoy_args))
+    );
+
+    let log_text = logs(&hub_log, &[&edge_log]);
+    stop_all(&mut hub, &mut [&mut edge], target_server).await;
+    backend_server.abort();
+    let _ = std::fs::remove_dir_all(&base);
+
+    let socks_body_got = socks_result
+        .unwrap_or_else(|error| panic!("socks curl join failed: {error}\n{log_text}"))
+        .unwrap_or_else(|error| panic!("socks curl through wss failed: {error}\n{log_text}"));
+    assert_eq!(socks_body_got, socks_body, "{log_text}");
+
+    let (status, body, raw) = decoy_result
+        .unwrap_or_else(|error| panic!("decoy curl join failed: {error}\n{log_text}"))
+        .unwrap_or_else(|error| panic!("decoy curl failed: {error}\n{log_text}"));
+    assert_eq!(status, 200, "{raw:?}\n{log_text}");
+    assert_eq!(body, "wss-decoy-live", "{raw:?}\n{log_text}");
+    let lower = raw.to_ascii_lowercase();
+    assert!(
+        lower.contains("x-backend: yes"),
+        "real backend missing: {raw:?}"
+    );
+    assert!(
+        !lower.contains("welcome"),
+        "static decoy page leaked: {raw:?}"
+    );
+    assert!(!lower.contains("xproxy"), "fingerprint leaked: {raw:?}");
+    assert!(
+        recorded
+            .lock()
+            .expect("record lock")
+            .iter()
+            .any(|r| r.head.starts_with("GET /live-check?q=wss HTTP/1.1\r\n")),
+        "method/path/query not preserved through WSS decoy"
     );
 }
 

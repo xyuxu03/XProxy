@@ -46,6 +46,7 @@
 #[cfg(test)]
 mod bench;
 mod config;
+mod decoy_proxy;
 mod fingerprint;
 mod link;
 mod proxy;
@@ -57,8 +58,8 @@ mod tls;
 mod ws;
 
 pub use config::{
-    DecoyConfig, LinkConfig, PaddingConfig, ProxyConfig, RetryPolicy, TlsClientConfig, TlsConfig,
-    TlsServerConfig, TransportMode, DEFAULT_USER_AGENT,
+    DecoyBackend, DecoyConfig, LinkConfig, PaddingConfig, ProxyConfig, RetryPolicy,
+    TlsClientConfig, TlsConfig, TlsServerConfig, TransportMode, DEFAULT_USER_AGENT,
 };
 pub use fingerprint::parse_fingerprint;
 pub use link::{AsyncReadWrite, Link, LinkFraming, Listener};

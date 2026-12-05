@@ -102,6 +102,11 @@ struct HubArgs {
     /// Link transport: `tcp` (default), `ws`, or `wss`.
     #[arg(long, value_name = "tcp|ws|wss", default_value = "tcp")]
     transport: String,
+    /// Reverse-proxy non-Upgrade HTTP requests to this plain-HTTP backend
+    /// (http://host:port) instead of the static decoy page. Requires
+    /// --listen with --transport ws|wss.
+    #[arg(long = "decoy-backend", value_name = "URL")]
+    decoy_backend: Option<String>,
     /// TLS material for WSS links (server cert/key for listeners, client
     /// trust material for dials).
     #[command(flatten)]
@@ -155,6 +160,11 @@ struct EdgeArgs {
     /// Link transport: `tcp` (default), `ws`, or `wss`.
     #[arg(long, value_name = "tcp|ws|wss", default_value = "tcp")]
     transport: String,
+    /// Reverse-proxy non-Upgrade HTTP requests to this plain-HTTP backend
+    /// (http://host:port) instead of the static decoy page. Requires
+    /// --listen with --transport ws|wss.
+    #[arg(long = "decoy-backend", value_name = "URL")]
+    decoy_backend: Option<String>,
     /// TLS material for WSS links (server cert/key for listeners, client
     /// trust material for dials).
     #[command(flatten)]
@@ -202,10 +212,19 @@ async fn run_hub(args: HubArgs) -> i32 {
             return 2;
         }
     };
+    let decoy = match build_decoy_config(mode, args.listen.is_some(), args.decoy_backend.as_deref())
+    {
+        Ok(decoy) => decoy,
+        Err(error) => {
+            eprintln!("[-] {error}");
+            return 2;
+        }
+    };
     let transport = xproxy::transport::LinkConfig {
         mode,
         tls,
         proxy,
+        decoy,
         ..Default::default()
     };
 
@@ -295,10 +314,19 @@ async fn run_edge(args: EdgeArgs) -> i32 {
             return 2;
         }
     };
+    let decoy = match build_decoy_config(mode, args.listen.is_some(), args.decoy_backend.as_deref())
+    {
+        Ok(decoy) => decoy,
+        Err(error) => {
+            eprintln!("[-] {error}");
+            return 2;
+        }
+    };
     let transport = xproxy::transport::LinkConfig {
         mode,
         tls,
         proxy,
+        decoy,
         ..Default::default()
     };
 
@@ -486,6 +514,42 @@ fn build_proxy_config(
     xproxy::transport::ProxyConfig::parse(raw)
         .map(Some)
         .map_err(|error| format!("invalid --proxy URL: {error}"))
+}
+
+/// Map the `--decoy-backend` flag onto the transport decoy config.
+///
+/// Rules (all reported as usage errors, exit 2):
+/// * the flag requires `--transport ws` or `wss` (TCP has no HTTP surface);
+/// * it configures a listener, so `--listen` must be present;
+/// * the URL must be a plain `http://host:port` authority (no path, query,
+///   fragment or userinfo; `https` backends are not supported yet).
+///
+/// Without the flag the static decoy page is kept, unchanged.
+fn build_decoy_config(
+    mode: xproxy::transport::TransportMode,
+    has_listen: bool,
+    backend: Option<&str>,
+) -> Result<xproxy::transport::DecoyConfig, String> {
+    use xproxy::transport::{DecoyBackend, DecoyConfig};
+    let Some(url) = backend else {
+        return Ok(DecoyConfig::default());
+    };
+    if !matches!(
+        mode,
+        xproxy::transport::TransportMode::Ws | xproxy::transport::TransportMode::Wss
+    ) {
+        return Err("--decoy-backend requires --transport ws or wss".into());
+    }
+    if !has_listen {
+        return Err(
+            "--decoy-backend configures a listener; nothing to listen on (pass --listen)".into(),
+        );
+    }
+    let backend = DecoyBackend::parse(url).map_err(|error| error.to_string())?;
+    Ok(DecoyConfig {
+        backend: Some(backend),
+        ..DecoyConfig::default()
+    })
 }
 
 /// Usage-time sanity check: the file exists, is readable and holds PEM text.
@@ -733,6 +797,67 @@ mod tests {
         );
         assert!(expand_forwards(&["10.0.0.5:80".to_string()], "local").is_err());
         assert!(expand_forwards(&[":80:18080".to_string()], "local").is_err());
+    }
+
+    #[test]
+    fn decoy_backend_flag_validation() {
+        use xproxy::transport::TransportMode;
+
+        // TCP has no HTTP surface for a decoy.
+        let error = build_decoy_config(TransportMode::Tcp, true, Some("http://127.0.0.1:8080"))
+            .unwrap_err();
+        assert!(error.contains("--transport ws or wss"), "{error}");
+
+        // The flag configures a listener; there must be one.
+        let error = build_decoy_config(TransportMode::Ws, false, Some("http://127.0.0.1:8080"))
+            .unwrap_err();
+        assert!(error.contains("--listen"), "{error}");
+
+        // https backends are explicitly unsupported in this version.
+        let error =
+            build_decoy_config(TransportMode::Ws, true, Some("https://example.test")).unwrap_err();
+        assert!(error.contains("http://"), "{error}");
+
+        // Paths, queries, fragments, userinfo and malformed ports are rejected.
+        for url in [
+            "http://example.test/base",
+            "http://example.test/?a=1",
+            "http://example.test/#f",
+            "http://user:pass@example.test",
+            "http://",
+            "http://[::1",
+            "http://host:0",
+            "http://host:99999",
+            "example.test:8080",
+        ] {
+            assert!(
+                build_decoy_config(TransportMode::Ws, true, Some(url)).is_err(),
+                "{url} must be rejected"
+            );
+        }
+
+        // Valid forms parse into host/port.
+        let config = build_decoy_config(TransportMode::Wss, true, Some("http://127.0.0.1:8080"))
+            .expect("valid decoy backend");
+        let backend = config.backend.expect("backend set");
+        assert_eq!(backend.host, "127.0.0.1");
+        assert_eq!(backend.port, 8080);
+
+        let config = build_decoy_config(TransportMode::Ws, true, Some("http://example.test"))
+            .expect("default port");
+        let backend = config.backend.expect("backend set");
+        assert_eq!(backend.port, 80);
+
+        let config = build_decoy_config(TransportMode::Ws, true, Some("http://[::1]:9000"))
+            .expect("bracketed ipv6");
+        let backend = config.backend.expect("backend set");
+        assert_eq!(backend.host, "::1");
+        assert_eq!(backend.port, 9000);
+
+        // Without the flag the static decoy page is kept unchanged.
+        let config = build_decoy_config(TransportMode::Ws, true, None).unwrap();
+        assert!(config.backend.is_none());
+        assert!(config.enabled);
     }
 
     #[test]

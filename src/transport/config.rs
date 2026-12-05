@@ -226,7 +226,8 @@ impl RetryPolicy {
 
 /// Fake HTTP backend served to non-Upgrade requests on WS/WSS listeners so a
 /// drive-by scanner sees an ordinary site — no version, health or product
-/// fingerprint is ever emitted.
+/// fingerprint is ever emitted. With `backend` set, non-Upgrade requests are
+/// reverse-proxied to that real plain-HTTP origin instead of the static page.
 #[derive(Debug, Clone)]
 pub struct DecoyConfig {
     pub enabled: bool,
@@ -235,6 +236,9 @@ pub struct DecoyConfig {
     pub body: String,
     /// Extra headers appended verbatim (`"Name: value"` pairs).
     pub extra_headers: Vec<(String, String)>,
+    /// Real decoy backend (`http://host:port`). `None` keeps the static page;
+    /// the static path is byte-identical to the pre-backend behavior.
+    pub backend: Option<DecoyBackend>,
 }
 
 impl Default for DecoyConfig {
@@ -251,7 +255,78 @@ impl Default for DecoyConfig {
             )
             .into(),
             extra_headers: Vec::new(),
+            backend: None,
         }
+    }
+}
+
+/// Upstream target for real decoy reverse proxying: a plain-HTTP authority.
+///
+/// v1 accepts only `http://host[:port]` with no path, query, fragment or
+/// userinfo: the proxy forwards whatever request target the client sent, so a
+/// fixed base path would be an extra (untested) rewrite semantic. `https://`
+/// backends are rejected for now (no TLS-to-backend leg exists yet).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecoyBackend {
+    pub host: String,
+    pub port: u16,
+}
+
+impl DecoyBackend {
+    /// Parse and validate a `--decoy-backend` URL. All failures are usage
+    /// errors (CLI exit 2), never runtime conditions.
+    pub fn parse(url: &str) -> anyhow::Result<Self> {
+        const SCHEME: &str = "http://";
+        if !url.to_ascii_lowercase().starts_with(SCHEME) {
+            bail!(
+                "decoy backend {url:?} must be a plain http://host:port URL (https backends are not supported yet)"
+            );
+        }
+        let authority = &url[SCHEME.len()..];
+        if authority.contains(['/', '?', '#']) {
+            bail!(
+                "decoy backend {url:?} must be http://host:port without a path, query or fragment"
+            );
+        }
+        if authority.contains('@') {
+            bail!("decoy backend {url:?} must not contain userinfo (user:pass@host)");
+        }
+        let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+            let close = stripped.find(']').ok_or_else(|| {
+                anyhow::anyhow!("decoy backend {url:?} has an unterminated IPv6 literal")
+            })?;
+            let host = &stripped[..close];
+            let after = &stripped[close + 1..];
+            let port = after
+                .strip_prefix(':')
+                .map(|p| {
+                    p.parse::<u16>()
+                        .map_err(|_| anyhow::anyhow!("decoy backend {url:?} has a bad port"))
+                })
+                .transpose()?
+                .unwrap_or(80);
+            (host.to_string(), port)
+        } else {
+            match authority.rsplit_once(':') {
+                Some((h, p)) => {
+                    if h.contains(':') {
+                        bail!("decoy backend {url:?}: bare IPv6 addresses need brackets, e.g. http://[::1]:8080");
+                    }
+                    let port = p
+                        .parse::<u16>()
+                        .map_err(|_| anyhow::anyhow!("decoy backend {url:?} has a bad port"))?;
+                    (h.to_string(), port)
+                }
+                None => (authority.to_string(), 80),
+            }
+        };
+        if host.is_empty() {
+            bail!("decoy backend {url:?} has an empty host");
+        }
+        if port == 0 {
+            bail!("decoy backend {url:?} port must be between 1 and 65535");
+        }
+        Ok(Self { host, port })
     }
 }
 

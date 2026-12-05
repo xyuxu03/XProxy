@@ -476,50 +476,61 @@ impl Listener {
     /// HTTP upgrade inside this call, bounded by
     /// [`LinkConfig::handshake_timeout`]: a candidate that stalls (silent TCP
     /// client, unfinished TLS handshake, incomplete upgrade) is closed when
-    /// the deadline hits and the concurrency permit moves on to the next
-    /// candidate — it is never held forever by a half-open handshake.
+    /// the deadline hits. Each candidate consumes one accept-concurrency
+    /// permit; a request that needs the decoy reverse proxy is handed to its
+    /// own task holding that permit, so a slow backend exchange never blocks
+    /// the next handshake.
     pub async fn accept(&self) -> anyhow::Result<(Link, std::net::SocketAddr)> {
         let (listener, gate) = match &self.inner {
             ListenerInner::Tcp { listener, gate } | ListenerInner::Ws { listener, gate, .. } => {
                 (listener, gate)
             }
         };
-        let permit = gate
-            .clone()
-            .acquire_owned()
-            .await
-            .context("accept gate closed")?;
-        let (mut stream, mut peer) = listener.accept().await.context("tcp accept")?;
-        crate::transport::tcp::configure(&stream, &self.cfg)
-            .context("socket configuration failed")?;
-
-        let (state, _) = Alive::new();
-        let deadline = self.cfg.handshake_timeout;
-        let link = match &self.inner {
-            ListenerInner::Tcp { .. } => Link::new(
-                Inner::Stream(Box::new(stream)),
-                LinkFraming::LengthPrefixed,
-                &self.cfg,
-                state,
-                Some(permit),
-            ),
+        match &self.inner {
+            ListenerInner::Tcp { .. } => {
+                let permit = gate
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .context("accept gate closed")?;
+                let (stream, peer) = listener.accept().await.context("tcp accept")?;
+                crate::transport::tcp::configure(&stream, &self.cfg)
+                    .context("socket configuration failed")?;
+                let (state, _) = Alive::new();
+                let link = Link::new(
+                    Inner::Stream(Box::new(stream)),
+                    LinkFraming::LengthPrefixed,
+                    &self.cfg,
+                    state,
+                    Some(permit),
+                );
+                Ok((link, peer))
+            }
             ListenerInner::Ws { tls, .. } => loop {
+                // One accept-concurrency permit per candidate: an accepted WS
+                // link holds it for its lifetime and a spawned decoy-proxy
+                // task holds one for the proxied exchange — both draw from the
+                // same bounded pool.
+                let permit = gate
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .context("accept gate closed")?;
+                let (stream, peer) = listener.accept().await.context("tcp accept")?;
+                crate::transport::tcp::configure(&stream, &self.cfg)
+                    .context("socket configuration failed")?;
+
                 let io: Box<dyn AsyncReadWrite> = match tls {
                     Some(acceptor) => {
                         let handshake =
                             async { acceptor.accept(stream).await.context("tls accept") };
-                        match with_handshake_deadline(deadline, handshake).await? {
+                        match with_handshake_deadline(self.cfg.handshake_timeout, handshake).await?
+                        {
                             Some(tls_stream) => Box::new(tls_stream),
                             // Deadline hit: the candidate is dropped (socket
-                            // closed) with the permit still held; try the next.
+                            // closed) and its permit is released; try the next.
                             None => {
                                 tracing::debug!(peer = %peer, "TLS handshake deadline");
-                                let (next, next_peer) =
-                                    listener.accept().await.context("tcp accept")?;
-                                crate::transport::tcp::configure(&next, &self.cfg)
-                                    .context("socket configuration failed")?;
-                                peer = next_peer;
-                                stream = next;
                                 continue;
                             }
                         }
@@ -527,31 +538,30 @@ impl Listener {
                     None => Box::new(stream),
                 };
                 let classified = with_handshake_deadline(
-                    deadline,
+                    self.cfg.handshake_timeout,
                     crate::transport::ws::accept_or_decoy(io, peer, &self.cfg),
                 )
                 .await?;
                 match classified {
                     Some(crate::transport::ws::WsClassified::WebSocket(ws)) => {
-                        // Same liveness state and the accept-concurrency permit
-                        // travel with the link for its whole lifetime.
-                        break Link::new_ws_with(ws, &self.cfg, state, Some(permit));
+                        // The liveness state and this candidate's permit travel
+                        // with the link for its whole lifetime.
+                        let (state, _) = Alive::new();
+                        break Ok((Link::new_ws_with(ws, &self.cfg, state, Some(permit)), peer));
                     }
-                    // Decoy served or connection dropped: keep the permit and
-                    // accept the next connection.
-                    Some(crate::transport::ws::WsClassified::Handled) => {}
-                    None => {
-                        tracing::debug!(peer = %peer, "WS handshake deadline");
+                    // The decoy reverse proxy owns the connection from here:
+                    // its task runs under this candidate's permit.
+                    Some(crate::transport::ws::WsClassified::Spawn(request)) => {
+                        tokio::spawn(crate::transport::decoy_proxy::run_decoy_request(
+                            *request, permit,
+                        ));
                     }
+                    // Static decoy served or connection dropped: the permit is
+                    // released and the loop accepts the next candidate.
+                    Some(crate::transport::ws::WsClassified::Handled) | None => {}
                 }
-                let (next, next_peer) = listener.accept().await.context("tcp accept")?;
-                crate::transport::tcp::configure(&next, &self.cfg)
-                    .context("socket configuration failed")?;
-                peer = next_peer;
-                stream = next;
             },
-        };
-        Ok((link, peer))
+        }
     }
 }
 
