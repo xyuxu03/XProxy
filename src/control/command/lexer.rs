@@ -2,6 +2,12 @@
 
 use crate::control::error::ControlError;
 
+/// Whether the grammar's `\` is an escape character: POSIX shells treat
+/// it as one, but Windows paths (`C:\dir\file`, `\\server\share\x`)
+/// must survive the field splitter verbatim — cmdline paths are not
+/// escape sequences on Windows.
+const BACKSLASH_ESCAPES: bool = cfg!(unix);
+
 /// Split a script into statements on `;` and newlines, honouring quotes.
 pub fn split_statements(input: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -15,7 +21,7 @@ pub fn split_statements(input: &str) -> Vec<String> {
             escaped = false;
             continue;
         }
-        if ch == '\\' && quote != Some('\'') {
+        if ch == '\\' && quote != Some('\'') && BACKSLASH_ESCAPES {
             current.push(ch);
             escaped = true;
             continue;
@@ -62,7 +68,7 @@ pub fn split_fields(line: &str) -> Result<Vec<String>, ControlError> {
             has_value = true;
             continue;
         }
-        if ch == '\\' && quote != Some('\'') {
+        if ch == '\\' && quote != Some('\'') && BACKSLASH_ESCAPES {
             escaped = true;
             continue;
         }
@@ -127,6 +133,54 @@ mod tests {
         assert_eq!(
             split_fields(r#"label "a b" c\ d"#).unwrap(),
             vec!["label", "a b", "c d"]
+        );
+    }
+
+    /// Unix keeps the historical POSIX escape: `c\ d` splits into one
+    /// backslash-free field, and the trailing-backslash behaviour is
+    /// unchanged. (This pins the cfg split the Windows paths rely on.)
+    #[cfg(unix)]
+    #[test]
+    fn unix_backslash_remains_an_escape() {
+        assert_eq!(
+            split_fields(r"file push a\ b c:\x").unwrap(),
+            vec!["file", "push", "a b", "c:x"]
+        );
+        assert_eq!(split_fields("trailing\\").unwrap(), vec!["trailing\\"]);
+    }
+
+    /// Windows path shapes must survive the field splitter byte-for-byte:
+    /// drive letters, UNC roots, backslashes and quoted paths with
+    /// spaces. PowerShell-style backtick escapes are NOT introduced —
+    /// `\` is a plain path separator here.
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_survive_field_splitting() {
+        assert_eq!(
+            split_fields(r"file push C:\Users\x\a.txt C:\out dir\f.bin").unwrap(),
+            vec!["file", "push", r"C:\Users\x\a.txt", r"C:\out", r"dir\f.bin"],
+            "unquoted windows paths keep their backslashes"
+        );
+        assert_eq!(
+            split_fields(r#"file push "C:\out dir\f.bin" D:\b.txt"#).unwrap(),
+            vec!["file", "push", r"C:\out dir\f.bin", r"D:\b.txt"],
+            "double-quoted paths keep spaces and backslashes"
+        );
+        assert_eq!(
+            split_fields(r"file push \\server\share\f.bin E:\y.bin").unwrap(),
+            vec!["file", "push", r"\\server\share\f.bin", r"E:\y.bin"],
+            "UNC roots stay intact"
+        );
+        let statements = split_statements(r"enter 1; ssh u@h:2222 80 key:C:\Users\k\id; exit");
+        assert_eq!(
+            statements,
+            vec!["enter 1", r"ssh u@h:2222 80 key:C:\Users\k\id", "exit"],
+            "statements containing windows paths split on ; untouched"
+        );
+        assert_eq!(
+            split_fields(r"ssh u@h:2222 80 key:C:\Users\k\id").unwrap(),
+            vec!["ssh", "u@h:2222", "80", r"key:C:\Users\k\id"],
+            "the ssh key path keeps its backslashes"
         );
     }
 }

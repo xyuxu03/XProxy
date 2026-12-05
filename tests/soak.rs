@@ -3,6 +3,10 @@
 //! This intentionally runs for roughly 90 seconds so several 30-second
 //! housekeeping ticks are crossed. It uses real `xproxy` hub/edge binaries and
 //! real curl requests through the SOCKS listener.
+//!
+//! Linux-only by nature: the FD/RSS sampling reads `/proc`.
+
+#![cfg(target_os = "linux")]
 
 mod common;
 

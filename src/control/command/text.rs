@@ -446,12 +446,6 @@ mod tests {
             "printf '%s\\n' one | tr a-z A-Z"
         );
 
-        assert_eq!(run_shell("printf \"a b\""), "a b");
-        assert_eq!(run_shell("printf '%s' 'a b'"), "a b");
-        assert_eq!(run_shell("printf '%s' \"it's\""), "it's");
-        assert_eq!(run_shell("printf '%s' 'a;b|c$d&&e'"), "a;b|c$d&&e");
-        assert_eq!(run_shell("printf '%s\\n' one | tr a-z A-Z"), "ONE\n");
-
         assert_eq!(
             parse_fields(&["exec".into(), "printf".into(), "hello".into()]).unwrap(),
             Command::Exec {
@@ -469,6 +463,53 @@ mod tests {
         }
     }
 
+    /// The preserved snippets run through the real Unix shell: the parse
+    /// layer must hand the operator's text to `/bin/sh -c` byte-for-byte.
+    /// (Windows runs a different shell — these POSIX snippets are not
+    /// expected to behave there and the Windows path exits the parse
+    /// layer unchanged; see the lexer tests for the Windows grammar.)
+    #[cfg(unix)]
+    #[test]
+    fn parsed_snippets_execute_via_bin_sh() {
+        assert_eq!(run_shell("printf \"a b\""), "a b");
+        assert_eq!(run_shell("printf '%s' 'a b'"), "a b");
+        assert_eq!(run_shell("printf '%s' \"it's\""), "it's");
+        assert_eq!(run_shell("printf '%s' 'a;b|c$d&&e'"), "a;b|c$d&&e");
+        assert_eq!(run_shell("printf '%s\\n' one | tr a-z A-Z"), "ONE\n");
+    }
+
+    /// Windows paths reach the command model unchanged: drive letters,
+    /// UNC roots and quoted paths with spaces parse into `PathBuf`s
+    /// byte-for-byte (both file targets and the ssh key material).
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_parse_into_commands() {
+        assert_eq!(
+            parse_line(r#"file push "C:\data dir\f.bin" C:\Users\x\a.txt"#).unwrap(),
+            Command::FilePush {
+                local: r"C:\data dir\f.bin".into(),
+                remote: r"C:\Users\x\a.txt".into()
+            }
+        );
+        assert_eq!(
+            parse_line(r"file pull \\server\share\f.bin E:\y.bin").unwrap(),
+            Command::FilePull {
+                remote: r"\\server\share\f.bin".into(),
+                local: r"E:\y.bin".into()
+            }
+        );
+        assert_eq!(
+            parse_line(r"ssh root@10.0.0.5:2222 80 key:C:\Users\k\id").unwrap(),
+            Command::Ssh {
+                user: "root".into(),
+                host: "10.0.0.5".into(),
+                port: 2222,
+                dport: 80,
+                auth: Some(SshAuth::Key(r"C:\Users\k\id".into()))
+            }
+        );
+    }
+
     fn exec_command(line: &str) -> String {
         match parse_line(line).unwrap() {
             Command::Exec { command } => command,
@@ -476,6 +517,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn run_shell(command: &str) -> String {
         let output = std::process::Command::new("/bin/sh")
             .arg("-c")

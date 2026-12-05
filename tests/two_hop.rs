@@ -725,7 +725,12 @@ async fn two_hop_exec_returns_real_output_from_deep_edge() {
         .await
         .expect("two-hop setup");
     let expected = format!("xproxy-two-hop-exec-{}", h.target_port);
+    // Platform shell selection: `printf` (no newline) on Unix; the
+    // `set /p` prompt trick on Windows prints without a newline too.
+    #[cfg(unix)]
     let command = format!("printf {expected}");
+    #[cfg(windows)]
+    let command = format!("<nul set /p xp={expected}");
 
     let setup: Result<(), String> = async {
         h.send(json!({

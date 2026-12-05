@@ -294,7 +294,6 @@ mod tests {
                 command: "printf \"a b\"".into()
             }
         );
-        assert_eq!(run_shell(&exec_command(string)), "a b");
 
         let object =
             Command::from_json("exec", &serde_json::json!({"command": "printf '%s' 'a b'"}))
@@ -305,18 +304,20 @@ mod tests {
                 command: "printf '%s' 'a b'".into()
             }
         );
-        assert_eq!(run_shell(&exec_command(object)), "a b");
 
+        // JSON argv lists are quoted for the shell that will run them.
+        // That shell is the platform's own (`/bin/sh` on Unix); a
+        // cross-platform re-quote needs a wire-level decision (the
+        // quoting platform cannot be known at parse time when the edge
+        // may run a different OS) and is intentionally left unchanged
+        // here.
         let argv = Command::from_json("exec", &serde_json::json!(["printf", "%s", "a b"])).unwrap();
-        assert_eq!(run_shell(&exec_command(argv)), "a b");
-
-        let argv_single =
-            Command::from_json("exec", &serde_json::json!(["printf", "%s", "it's"])).unwrap();
-        assert_eq!(run_shell(&exec_command(argv_single)), "it's");
-
-        let argv_meta =
-            Command::from_json("exec", &serde_json::json!(["printf", "%s", "a;b|c$d&&e"])).unwrap();
-        assert_eq!(run_shell(&exec_command(argv_meta)), "a;b|c$d&&e");
+        assert_eq!(
+            argv,
+            Command::Exec {
+                command: "'printf' '%s' 'a b'".into()
+            }
+        );
 
         for args in [
             serde_json::json!(null),
@@ -329,6 +330,31 @@ mod tests {
         }
     }
 
+    /// The preserved snippets and the POSIX-quoted argv form must survive
+    /// a real `/bin/sh -c` round trip (Unix shell semantics).
+    #[cfg(unix)]
+    #[test]
+    fn json_exec_snippets_execute_via_bin_sh() {
+        let string = Command::from_json("exec", &serde_json::json!("printf \"a b\"")).unwrap();
+        assert_eq!(run_shell(&exec_command(string)), "a b");
+
+        let object =
+            Command::from_json("exec", &serde_json::json!({"command": "printf '%s' 'a b'"}))
+                .unwrap();
+        assert_eq!(run_shell(&exec_command(object)), "a b");
+
+        let argv = Command::from_json("exec", &serde_json::json!(["printf", "%s", "a b"])).unwrap();
+        assert_eq!(run_shell(&exec_command(argv)), "a b");
+
+        let argv_single =
+            Command::from_json("exec", &serde_json::json!(["printf", "%s", "it's"])).unwrap();
+        assert_eq!(run_shell(&exec_command(argv_single)), "it's");
+
+        let argv_meta =
+            Command::from_json("exec", &serde_json::json!(["printf", "%s", "a;b|c$d&&e"])).unwrap();
+        assert_eq!(run_shell(&exec_command(argv_meta)), "a;b|c$d&&e");
+    }
+
     fn exec_command(command: Command) -> String {
         match command {
             Command::Exec { command } => command,
@@ -336,6 +362,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn run_shell(command: &str) -> String {
         let output = std::process::Command::new("/bin/sh")
             .arg("-c")
