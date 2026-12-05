@@ -1060,6 +1060,9 @@ mod tests {
         let link = testkit::boot_with_executor("edge@localonly").await;
         let rt = link.rt; // no set_current: hub-context (local) exec path
 
+        // Only the POSIX snippet embeds the /proc-visible marker; the
+        // equivalent Windows budget-bound command has nothing to probe.
+        #[cfg(unix)]
         let marker = format!("never-finishes-{}", std::process::id());
         #[cfg(unix)]
         let cmd = format!("while :; do :; done # {marker}");
@@ -1107,7 +1110,10 @@ mod tests {
 
         // The grandchild carries the per-run marker in its argv, so /proc
         // (Linux) reveals any survivor; other platforms still prove the
-        // deadline semantics through the status/elapsed assertions.
+        // deadline semantics through the status/elapsed assertions. The
+        // marker lives in the POSIX snippet only — the Windows tree spends
+        // its budget in ping instead.
+        #[cfg(unix)]
         let marker = format!("987654321.{}", std::process::id());
         #[cfg(unix)]
         let cmd = format!("sh -c \"sleep {marker}\"");
@@ -1218,6 +1224,9 @@ mod tests {
     /// shell runs behind it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn exec_local_read_failure_kills_and_reaps() {
+        // As in the deadline twin, the marker only rides the POSIX
+        // snippet; the survivor probe itself is Linux-only anyway.
+        #[cfg(unix)]
         let marker = format!("read-fail-reap-{}", std::process::id());
         #[cfg(unix)]
         let snippet = format!("while :; do :; done # {marker}");
@@ -1888,18 +1897,19 @@ mod tests {
         rt.set_current(Some(deep_rec)).await;
 
         // The mandated shape: a real command with a unique marker that
-        // exits 42, through hub -> edge1 relay -> deep executor.
+        // exits 42, through hub -> edge1 relay -> deep executor — the
+        // platform snippet pair, executed by the deep edge's own shell.
         let marker = format!("two-level-exec-marker-{}", std::process::id());
         let outcome = tokio::time::timeout(
             Duration::from_secs(15),
-            rt.exec_outcome(&format!("echo {marker}; exit 42")),
+            rt.exec_outcome(&print_line_then_exit(&marker, 42)),
         )
         .await
         .expect("two-level exec settles")
         .expect("completed command is not an error");
         assert_eq!(
             outcome.output,
-            format!("{marker}\n"),
+            format!("{marker}{LINE_ENDING}"),
             "exact output carried through both hops"
         );
         assert_eq!(
@@ -1911,7 +1921,7 @@ mod tests {
         // Zero-status case through the same two-hop path.
         let zero = tokio::time::timeout(
             Duration::from_secs(15),
-            rt.exec_outcome(&format!("printf {marker}-zero")),
+            rt.exec_outcome(&print_no_newline(&format!("{marker}-zero"))),
         )
         .await
         .expect("zero-status exec settles")

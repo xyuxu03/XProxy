@@ -356,6 +356,7 @@ mod tests {
         assert_eq!(run_shell(&exec_command(argv_meta)), "a;b|c$d&&e");
     }
 
+    #[cfg(unix)]
     fn exec_command(command: Command) -> String {
         match command {
             Command::Exec { command } => command,

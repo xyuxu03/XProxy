@@ -10,13 +10,20 @@
 //! the command with a usage error instead of pretending to work.
 
 use std::io::Write;
-use std::time::Duration;
 
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
+
+use crate::control::error::ControlError;
+use crate::control::jsonl;
+
+#[cfg(target_os = "linux")]
+use std::time::Duration;
+
+#[cfg(target_os = "linux")]
 use serde_json::json;
 
-use crate::control::error::{ControlError, ErrorCode};
-use crate::control::jsonl;
+#[cfg(target_os = "linux")]
+use crate::control::error::ErrorCode;
 
 #[cfg(target_os = "linux")]
 use tokio::io::AsyncWriteExt;
@@ -125,7 +132,7 @@ pub async fn run_port_reuse<W: Write, E: Write>(
     #[cfg(not(target_os = "linux"))]
     {
         let cmd = format!("port-reuse {}", args.action.as_str());
-        return fail(
+        fail(
             args.json,
             &cmd,
             out,
@@ -134,7 +141,7 @@ pub async fn run_port_reuse<W: Write, E: Write>(
                 "port-reuse is only supported on Linux: the rkon/rkoff trigger arms iptables \
                  rules owned by a Linux-side listener; this build cannot arm them",
             ),
-        );
+        )
     }
 
     #[cfg(target_os = "linux")]
