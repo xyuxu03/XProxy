@@ -49,13 +49,22 @@ pub(crate) async fn pump_tcp(
     let compat = stream.compat();
     let (mut sr, mut sw) = tokio::io::split(compat);
     let (mut tr, mut tw) = sock.into_split();
+    // Propagate EOF as a FIN on the destination write half in *both*
+    // directions. Dropping a write half is not enough: without an explicit
+    // shutdown the peer keeps its read half open, both pumps block, and the
+    // accepted socket plus the remote dial socket leak (the CI soak exposed
+    // this as one leaked FD per SOCKS request).
     let up = async {
         let mut buf = vec![0u8; PUMP_BUF_SIZE];
-        copy_sized(&mut tr, &mut sw, &mut buf).await
+        let res = copy_sized(&mut tr, &mut sw, &mut buf).await;
+        let _ = sw.shutdown().await;
+        res
     };
     let down = async {
         let mut buf = vec![0u8; PUMP_BUF_SIZE];
-        copy_sized(&mut sr, &mut tw, &mut buf).await
+        let res = copy_sized(&mut sr, &mut tw, &mut buf).await;
+        let _ = tw.shutdown().await;
+        res
     };
     let mut g = guard;
     tokio::select! {
