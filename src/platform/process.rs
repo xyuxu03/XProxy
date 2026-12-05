@@ -255,14 +255,19 @@ fn resume_suspended_child(pid: Option<u32>) -> io::Result<()> {
         if resumed == u32::MAX {
             return Err(io::Error::last_os_error());
         }
-        if resumed == 0 {
-            // CREATE_SUSPENDED starts the initial thread with suspend
-            // count 1; a 0 here means something else resumed it first or
-            // the creation flags were tampered with — the scoping
-            // argument would no longer hold, so refuse it.
-            return Err(io::Error::other(
-                "the child was not suspended when it should have been",
-            ));
+        // CREATE_SUSPENDED hands us the initial thread with exactly one
+        // suspend, so the previous count reported by ResumeThread must be
+        // exactly 1. Anything else collapses the scoping guarantee and
+        // goes to the in-job failure cleanup — no retry masks it:
+        // * 0: the thread was never suspended, so the creation flags were
+        //   not honored and the child may already have run unscoped;
+        // * >1: some extra suspension is held elsewhere; a single resume
+        //   would leave the thread STILL suspended while this function
+        //   reported success — a hang, and lying about it.
+        if resumed != 1 {
+            return Err(io::Error::other(format!(
+                "unexpected suspend count {resumed} where exactly 1 is required"
+            )));
         }
     }
     Ok(())
