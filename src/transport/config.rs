@@ -297,14 +297,25 @@ impl DecoyBackend {
             })?;
             let host = &stripped[..close];
             let after = &stripped[close + 1..];
-            let port = after
-                .strip_prefix(':')
-                .map(|p| {
+            // Only an optional `:port` may follow the closing bracket; any
+            // other trailing bytes are rejected instead of silently dropped.
+            let port = match after.strip_prefix(':') {
+                Some(p) => {
+                    if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                        bail!("decoy backend {url:?} has a bad port");
+                    }
                     p.parse::<u16>()
-                        .map_err(|_| anyhow::anyhow!("decoy backend {url:?} has a bad port"))
-                })
-                .transpose()?
-                .unwrap_or(80);
+                        .map_err(|_| anyhow::anyhow!("decoy backend {url:?} has a bad port"))?
+                }
+                None if after.is_empty() => 80,
+                None => {
+                    bail!("decoy backend {url:?} has trailing garbage after the bracketed host")
+                }
+            };
+            // A bracketed authority must be a real IPv6 address.
+            host.parse::<std::net::Ipv6Addr>().map_err(|_| {
+                anyhow::anyhow!("decoy backend {url:?} does not contain a valid IPv6 address")
+            })?;
             (host.to_string(), port)
         } else {
             match authority.rsplit_once(':') {
@@ -315,19 +326,37 @@ impl DecoyBackend {
                     let port = p
                         .parse::<u16>()
                         .map_err(|_| anyhow::anyhow!("decoy backend {url:?} has a bad port"))?;
+                    validate_hostname(h, url)?;
                     (h.to_string(), port)
                 }
-                None => (authority.to_string(), 80),
+                None => {
+                    validate_hostname(authority, url)?;
+                    (authority.to_string(), 80)
+                }
             }
         };
-        if host.is_empty() {
-            bail!("decoy backend {url:?} has an empty host");
-        }
         if port == 0 {
             bail!("decoy backend {url:?} port must be between 1 and 65535");
         }
         Ok(Self { host, port })
     }
+}
+
+/// Hostnames are restricted to letters, digits, dots, dashes and underscores:
+/// spaces, control characters, backslashes and separators never appear in a
+/// valid authority and must not be smuggled into a dial target or a generated
+/// Host header. Bracketed authorities are validated as IPv6 instead.
+fn validate_hostname(host: &str, url: &str) -> anyhow::Result<()> {
+    if host.is_empty() {
+        bail!("decoy backend {url:?} has an empty host");
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        bail!("decoy backend {url:?} has an invalid host (letters, digits, '.', '-', '_' only)");
+    }
+    Ok(())
 }
 
 /// Full transport configuration. The first six fields are the frozen contract.
