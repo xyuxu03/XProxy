@@ -1,0 +1,254 @@
+# XProxy
+
+XProxy 是一个 Rust 编写的树形多跳代理，面向授权渗透测试。hub 作为控制根，多个
+edge 逐级接入形成树形拓扑；每一跳独立 Noise 加密，业务流与 RPC 通过 yamux 复用。
+单一静态二进制，不依赖 OpenSSL。
+
+版本：**3.0.0**。
+
+> 仅在获得明确授权的系统上使用 XProxy。
+
+## 构建
+
+需要 Rust 1.85 或更新版本。
+
+```bash
+# 开发构建
+cargo build
+
+# 本地优化构建
+cargo build --release
+
+# musl 静态发布（需要 cargo-zigbuild 与 zig）
+cargo zigbuild --release --target x86_64-unknown-linux-musl
+```
+
+发布工作流构建 Linux musl 静态二进制：`x86_64`、`aarch64` 与
+`armv7`（`musleabihf`）。发布配置使用 `lto=fat`、
+`codegen-units=1`、`panic=abort`、`strip=symbols`。
+
+## 快速开始
+
+同一条链路上的 hub 与 edge 必须使用相同的 `--passwd`。
+
+```bash
+# 终端 1：edge 监听 hub 接入
+xproxy edge --listen 0.0.0.0:9999 --passwd 'ChangeMe!'
+
+# 终端 2：hub 连接 edge，等待节点、选择节点并开启 SOCKS5
+xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
+  --wait 1 --node 1 --socks 11080 --stay
+```
+
+验证：
+
+```bash
+curl --socks5-hostname 127.0.0.1:11080 http://10.0.0.5/
+```
+
+也可以反向建立连接：
+
+```bash
+xproxy hub --listen 0.0.0.0:9999 --passwd 'ChangeMe!'
+xproxy edge --connect 10.0.0.5:9999 --passwd 'ChangeMe!'
+```
+
+## 子命令
+
+```text
+xproxy hub  [--listen host:port | --connect host:port] --passwd string [控制参数]
+xproxy edge (--listen host:port | --connect host:port) --passwd string
+xproxy ctl port-reuse start|stop --rhost host --rport port [--lport port] [--json]
+xproxy version
+```
+
+| 命令 | 作用 |
+|---|---|
+| `xproxy hub` | 启动 hub 及交互/批量控制面。 |
+| `xproxy edge` | 启动 edge 监听或出站连接。 |
+| `xproxy ctl port-reuse start` | 发送端口复用启动触发串 `rkon`。 |
+| `xproxy ctl port-reuse stop` | 发送端口复用停止触发串 `rkoff`。 |
+| `xproxy version` | 输出 `xproxy 3.0.0`。 |
+
+### Hub 参数
+
+| 参数 | 说明 |
+|---|---|
+| `--listen host:port` | 监听 edge 连接。 |
+| `--connect host:port` | 连接 edge 监听地址。 |
+| `--passwd string` | 设置每跳 Noise 认证密码。 |
+| `-c, --command commands` | 执行以 `;` 或换行分隔的批量命令。 |
+| `--script file` | 从文件读取批量命令。 |
+| `--json` | stdout 只输出 JSONL，人类可读输出转到 stderr。 |
+| `--stay` | 批量结束后继续运行，保持代理与转发监听。 |
+| `--no-banner` | 不显示交互 banner。 |
+| `--wait N` | 等待至少 N 个在线节点（简写 `wait N`，包含多跳节点）。 |
+| `--wait-timeout 30s` | `--wait` 超时，最小 1s，默认 30s。 |
+| `--node id\|number\|label` | 选择节点（简写 `topology; enter`）。 |
+| `--socks port` | 为 `--node` 开启 SOCKS5（简写 `proxy socks`）。 |
+| `--forward-local rhost:rport:lport` | 为 `--node` 增加本地转发（可重复）。 |
+| `--forward-remote lhost:lport:rport` | 为 `--node` 增加远程转发（可重复）。 |
+
+`--listen` 与 `--connect` 互斥；`-c` 与 `--script` 互斥。`--socks`、
+`--forward-local` 与 `--forward-remote` 都需要 `--node`。长隧道（`proxy socks`、
+`forward local`、`forward remote`、`bind`、`ssh`）在批量模式下必须配合
+`--stay`，否则返回用法错误。
+
+### Edge 参数
+
+| 参数 | 说明 |
+|---|---|
+| `--listen host:port` | 监听 hub 连接。 |
+| `--connect host:port` | 连接 hub 监听地址。 |
+| `--passwd string` | 设置每跳 Noise 认证密码。 |
+
+### 传输与 WSS
+
+hub 与 edge 都支持 `--transport tcp|ws|wss`，默认 `tcp`。WSS 使用 rustls/ring：
+
+| 参数 | 说明 |
+|---|---|
+| `--transport wss` | WebSocket over TLS。 |
+| `--tls-cert PEM` / `--tls-key PEM` | WSS 监听端证书链与私钥，必须成对提供。 |
+| `--tls-ca PEM` | WSS 拨号端额外信任的 CA bundle，可重复。 |
+| `--tls-fingerprint SHA-256` | WSS 拨号端固定服务端证书指纹（64 位十六进制）。 |
+| `--tls-server-name NAME` | WSS 拨号端覆盖 SNI/证书名。 |
+| `--tls-skip-verify` | 仅自签实验环境跳过证书校验；与 `--tls-fingerprint` 互斥。 |
+
+TLS 参数只用于 `--transport wss`。监听端需要证书/私钥；拨号端使用 CA、
+指纹、SNI 或跳过校验。CLI 目前不暴露客户端证书 mTLS 参数。
+
+```bash
+# WSS listener
+xproxy hub --listen 0.0.0.0:9999 --passwd 'ChangeMe!' \
+  --transport wss --tls-cert /path/server.crt --tls-key /path/server.key
+
+# WSS dialer (choose CA, fingerprint, or skip-verify)
+xproxy edge --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
+  --transport wss --tls-ca /path/ca.crt --tls-server-name xproxy.example
+```
+
+## 控制命令
+
+| 命令 | 说明 |
+|---|---|
+| `help` / `exit` | 显示帮助 / 退出。 |
+| `topology` | 同步并显示树形拓扑。 |
+| `wait [count] [timeout_seconds]` | 等待至少 count 个节点接入。 |
+| `enter <id\|number\|label>` | 选择操作目标节点；返回 hub 使用 `leave`。 |
+| `leave` | 返回 hub 上下文。 |
+| `show` | 显示所选节点编号与标签。 |
+| `label [--clear \| <label>]` | 查看、设置或清空标签。 |
+| `bind <port>` | 在 hub 上增加一个供 edge 接入的监听端口。 |
+| `dial <ip> <port>` | 从 hub 拨号接入一个 edge 监听地址。 |
+| `ssh <user@host:port> <dport> key:<path>` | 通过系统 `ssh -W` 建立 SSH 隧道。 |
+| `exec <command...>` | 在所选上下文执行命令并返回输出/退出状态。 |
+| `file push <local> <remote>` | 推送文件到所选上下文。 |
+| `file pull <remote> <local>` | 从所选上下文拉取文件。 |
+| `proxy socks <port>` | 在本地开启到所选上下文的 SOCKS5 代理。 |
+| `forward local <rhost> <rport> <lport>` | hub 监听 `lport`，经所选 edge 访问 `rhost:rport`。 |
+| `forward remote <lhost> <lport> <rport>` | 所选 edge 监听 `rport`，回连 hub 的 `lhost:lport`。 |
+| `tunnel list` | 列出已注册隧道。 |
+| `tunnel close <id>` | 关闭指定隧道。 |
+
+`exec` 不是交互式 shell：必须提供命令。文本和 JSON 字符串/对象保留原始 shell
+片段；JSON 数组按 argv 列表为 `/bin/sh` 安全引用后执行。结果数据包含
+`output`、`exit_code`、`signal`、`status` 和 `human`；非零退出码是已完成的
+命令结果，不再伪造成功。
+
+`file push` 只有在远端 sink 返回字节计数 receipt 后才成功；`file push`/`file pull`
+的结果数据为 `{"bytes": N}`。控制面结果本身不内嵌 SHA-256；E2E 测试会独立校验
+源文件与远端/回传文件的 SHA-256。
+
+链路断开会剪枝节点并销毁相关会话，同时触发拓扑重同步。使用相同稳定 label
+重启 edge 可恢复按 label 固定的 SOCKS/forward-local 选择和 forward-remote 重挂载；
+已建立的应用层流不会被透明迁移。
+
+## 批量与 JSONL
+
+```bash
+xproxy hub --listen 0.0.0.0:9999 --passwd 'ChangeMe!' \
+  -c 'wait 1 30; topology; enter 1; proxy socks 1080' --stay --json
+```
+
+- 启动先发 `hello` 事件，监听就绪发 `ready` 事件。
+- 运行期事件包括 `node.online`、`node.offline`、`topology`、`tunnel.ready`、
+  `tunnel.closed`。
+- 请求为 `{"v":1,"id":"a1","type":"request","cmd":"...","args":{...}}`。
+- 结果为 `{"v":1,"id":"a1","type":"result","cmd":"...","ok":true,"data":{...}}`。
+- 失败时 `ok:false`，并带 `error{code,message,retryable,hint}`。
+- `--json` 下 stdout 只含 JSONL，人类日志走 stderr。
+
+完整协议、错误码与 Python 示例见 [docs/agent.md](docs/agent.md)。
+
+### 退出码
+
+| 码 | 含义 |
+|---|---|
+| 0 | 成功 |
+| 1 | 运行/IO 错误 |
+| 2 | 用法/脚本错误 |
+| 3 | 认证或握手失败 |
+| 4 | 超时 |
+| 5 | 协议版本不匹配 |
+| 6 | 传输拨号/监听失败 |
+| 7 | 节点或隧道不存在、离线 |
+| 130 / 143 | SIGINT / SIGTERM |
+
+## 端口复用
+
+```bash
+# 开启 iptables 复用规则（需要 root）
+xproxy ctl port-reuse start --rhost 192.168.204.135 --rport 80
+
+# 关闭
+xproxy ctl port-reuse stop --rhost 192.168.204.135 --rport 80
+```
+
+`--rhost` 与 `--rport` 必填。`--lport` 仅供脚本记录本地重定向端口，程序校验后
+不会发送。使用 `SIGINT`/`SIGTERM` 退出以清理规则。
+
+## 验证
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+
+# 单跳 / 两跳 / 重连 / WS / WSS / bind+dial / SSH pivot / ctl
+cargo test --test single_hop
+cargo test --test two_hop
+cargo test --test reconnect
+cargo test --test ws_e2e
+cargo test --test wss_e2e
+cargo test --test bind_dial
+cargo test --test ssh_pivot
+cargo test --test ctl_port_reuse
+cargo test --test soak
+
+# Docker 两跳 E2E 与静态产物检查
+bash tests/docker/run.sh
+bash tests/docker/check-static.sh
+```
+
+资源 soak 已存在并通过：约 92 秒，FD 稳定，无显著 RSS 增长；与 legacy/Go 的
+公平性能对比仍在评估中。
+
+### 当前性能快照
+
+数据泵使用 64 KiB 缓冲区，以平衡系统调用开销、yamux 流控延迟和单流内存占用；
+下列数值都基于该固定缓冲区大小，是实测结果，不代表普适保证。
+
+- 独立单跳 TCP：**538.2 / 538.1 / 556.8 MiB/s**（旧 Go 实现均值
+  **544.4 MiB/s**，与上述结果同一水平）。
+- 明文 WS 单跳均值：**约 657.8 MiB/s**。
+- 两跳 TCP：**约 379.4 MiB/s**，负载波动较大；第二跳中继存在实际成本。
+- 旧 Go 等价两跳配置未能完成拓扑注册，因此没有可信的 Go 两跳比值；这不表示
+  所有传输方式都与旧实现持平。
+
+复现命令与环境说明将记录在
+[`tests/bench/README.md`](tests/bench/README.md)。
+
+协议、传输与故障排查见 [docs/protocol.md](docs/protocol.md)、
+[docs/transport.md](docs/transport.md)、
+[docs/troubleshooting.md](docs/troubleshooting.md)。

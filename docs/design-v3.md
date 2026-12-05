@@ -1,0 +1,140 @@
+# XProxy v3 设计契约（冻结）
+
+本文件是实现的唯一契约。子代理不得修改模块边界、公共 API、协议字段和退出码。
+任何变更必须先由主代理评审并更新本文件。
+
+## 1. 定位
+
+面向授权渗透测试的轻量多跳通道工具：树形拓扑、每跳 Noise 加密、yamux 多路复用、
+人与 AI Agent 共用一套控制面。单二进制、无 OpenSSL、musl 静态发布。
+
+## 2. 架构与模块边界
+
+```text
+TCP → [TLS/WSS] → Noise 帧 → yamux → streams
+```
+
+| 模块 | 目录 | 职责 | 负责 |
+|---|---|---|---|
+| core | `src/core/` | PeerId、Topology actor、SessionTable、错误 | A |
+| wire | `src/wire/` | Noise 握手、CBOR 控制报文、yamux 会话 | A |
+| transport | `src/transport/` | TCP/WS/WSS、TLS、重连、心跳、背压 | B |
+| hub | `src/hub/` | hub 运行时、监听、转发目标 | A+C |
+| edge | `src/edge/` | SOCKS5、正/反转发、文件、exec、pivot | A+C |
+| control | `src/control/` | Command、Executor、JSONL、TTY、shorthand | C |
+| ctl | `src/ctl.rs` | port-reuse 等工具命令 | C |
+
+yamux 的 **stream 0 固定为控制流（RPC）**；每个业务会话一条独立 stream。
+
+## 3. 公共 API（冻结）
+
+```rust
+#[async_trait]
+pub trait Transport {
+    async fn bind(&self, addr: &str) -> anyhow::Result<Listener>;
+    async fn connect(&self, addr: &str) -> anyhow::Result<Link>;
+}
+
+pub struct LinkConfig { /* mode, tls, keepalive, idle_timeout, write_timeout, retry */ }
+
+pub struct Session { /* noise + yamux */ }
+impl Session {
+    pub async fn handshake(link: Link, cfg: &NoiseConfig) -> anyhow::Result<Session>;
+    pub async fn rpc(&self, req: ControlMsg) -> anyhow::Result<ControlMsg>; // req_id + 超时
+    pub async fn open_stream(&self, kind: StreamKind) -> anyhow::Result<Stream>;
+    pub async fn accept_stream(&self) -> anyhow::Result<Stream>;
+}
+
+pub struct Topology { /* epoch, peers, routes 均私有 */ }
+impl Topology {
+    pub fn route_next(&self, dst: PeerId) -> Option<PeerId>;
+    pub fn apply_sync(&mut self, sync: Sync) -> anyhow::Result<()>;
+    pub fn on_link_down(&mut self, peer: PeerId) -> Vec<PeerId>;
+}
+```
+
+## 4. 协议
+
+### 4.1 握手
+- `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s`。
+- 密码经 HKDF 得 PSK；客户端 Noise static **每连接临时生成**。
+- `prologue = chain_id`，绑定目标链路，防跨跳重放。
+- 握手后双向发送加密 `Hello{version, peer_id, role}`，确认后才进入 yamux。
+- 每跳独立密钥，24h 或空闲时重握手。
+
+### 4.2 帧与复用
+- TCP：`length_delimited(u16)`，对齐 Noise 65535 上限。
+- WS：一个 binary message = 一个 Noise message，不再叠长度前缀。
+- yamux：默认流控，连接级 1GiB 上限；控制流独立，避免被大文件流饿死。
+
+### 4.3 控制报文（CBOR）
+```cbor
+Hello{version, peer_id, role, capabilities}
+Sync{epoch, entries:[{id, parent}]}
+Open{req_id, kind, target}          // connect / listen / dial_back / exec / file_push / file_pull / shell
+OpenAck{req_id, stream_id, ok, error}
+Ping / Pong
+Close{stream_id, reason}
+```
+所有 `Open/OpenAck` 必须携带 `req_id` 与 `stream_id`。
+
+### 4.4 转发语义（写死）
+- `forward local <rhost> <rport> <lport>`：hub 监听 `lport`，向 edge 发 `Open{connect, rhost:rport}`。
+- `forward remote <lhost> <lport> <rport>`：hub 向 edge 发 `Open{listen, rport}`；edge 接受后回发
+  `Open{dial_back, lhost:lport}`，hub 拨通并**等待 OpenAck 后才进入数据转发**。
+
+## 5. Agent 控制面（JSONL）
+
+```json
+{"v":1,"id":"a1","type":"request","cmd":"proxy socks","args":{"listen":"127.0.0.1:1080","node":1}}
+{"v":1,"id":"a1","type":"result","cmd":"proxy socks","ok":true,"data":{"tunnel_id":"t1","listen":"127.0.0.1:1080"}}
+{"v":1,"type":"event","event":"node.online","data":{"node":1,"addr":"10.0.0.11:51234"}}
+```
+
+- 启动先发 `hello`，监听就绪发 `event:ready`；`--json` 时 stdout 只含 JSONL，人类日志走 stderr。
+- TTY、`-c/--script`、JSONL 共用同一 `Command` 与 `Executor`。
+- shorthand：`--wait N --node 1 --socks 1080 --stay --json` → `wait; topology; enter; proxy socks`。
+  长隧道（socks/forward/bind/ssh）必须 `--stay`，否则返回用法错误。
+
+### 退出码
+| 码 | 含义 |
+|---|---|
+| 0 | 成功 |
+| 1 | 运行/IO 错误 |
+| 2 | 用法/脚本错误 |
+| 3 | 认证或握手失败 |
+| 4 | 超时 |
+| 5 | 协议版本不匹配 |
+| 6 | 传输拨号/监听失败 |
+| 7 | 节点或隧道不存在、离线 |
+| 130 / 143 | SIGINT / SIGTERM |
+
+## 6. 命令清单
+
+`topology`、`wait`、`enter`、`leave`、`show`、`label`、`bind`、`dial`、`ssh`、`exec`、
+`file push`、`file pull`、`proxy socks`、`forward local`、`forward remote`、
+`tunnel list`、`tunnel close`、`help`、`exit`。
+
+## 7. 硬约束（来自 Go 版教训）
+
+1. 禁止包级全局可变状态；注册表归 actor 所有。
+2. 禁止无类型 channel 与 EOF 哨兵；使用有界 channel + 显式取消。
+3. 每个请求/响应必须带关联 ID，所有等待必须有超时。
+4. 会话必须有监督任务与看门狗；分配失败返回 `Result`，不得用合法 ID 当哨兵。
+5. 禁止火忘式命令；CLI 的 `ok` 必须反映真实操作结果。
+6. 重连必须触发拓扑重同步（`Sync.epoch`），链路断开即剪枝并销毁相关会话。
+7. 控制面与数据面分离，任何慢消费者不得阻塞整条链路。
+
+## 8. 技术选型
+
+tokio、snow、yamux、tokio-tungstenite、tokio-rustls/rustls（`ring`，禁 `aws_lc_rs`）、
+clap、serde + ciborium（线上）、serde_json（控制面）、tracing、bytes、dashmap、tokio-util。
+发布：musl 静态，`lto=fat codegen-units=1 panic=abort strip=symbols`，`cargo zigbuild`。
+
+## 9. 验收
+
+- `cargo fmt/clippy/test` 全绿。
+- 单跳与两跳：SOCKS5、`forward local`、`forward remote`、`file push/pull`、`exec` 全通。
+- WSS 自签链路可用，Docker 多跳 E2E 通过。
+- 断线重连后隧道恢复，无内存/FD 泄漏。
+- 与 `legacy/go` 同机吞吐对比无显著回退。

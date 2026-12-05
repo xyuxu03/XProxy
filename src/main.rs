@@ -1,0 +1,703 @@
+//! XProxy v3 single binary entry point.
+//!
+//! Subcommands map one-to-one onto the frozen runtime configs:
+//!
+//! ```text
+//! xproxy hub  [--listen host:port | --connect host:port] --passwd string [control flags]
+//! xproxy edge (--listen host:port | --connect host:port) --passwd string
+//! xproxy ctl port-reuse start|stop --rhost host --rport port [--lport port] [--json]
+//! xproxy version
+//! ```
+//!
+//! Exit codes are defined in `docs/design-v3.md` §5 and implemented by
+//! [`xproxy::control::ErrorCode`].
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::{Args as ClapArgs, Parser, Subcommand};
+
+use xproxy::control::ControlOptions;
+use xproxy::edge::EdgeConfig;
+use xproxy::hub::HubConfig;
+
+#[derive(Parser)]
+#[command(
+    name = "xproxy",
+    version = xproxy::VERSION,
+    about = "Tree-shaped multi-hop proxy for authorized penetration testing",
+    disable_help_subcommand = true
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Start the hub (control node) and its control shell.
+    Hub(HubArgs),
+    /// Start an edge node.
+    Edge(EdgeArgs),
+    /// Utility commands (port-reuse).
+    Ctl(xproxy::ctl::Args),
+    /// Print version information.
+    Version,
+}
+
+#[derive(ClapArgs, Debug)]
+struct HubArgs {
+    /// Listen for edge connections, e.g. 0.0.0.0:9999.
+    #[arg(long, value_name = "host:port", conflicts_with = "connect")]
+    listen: Option<String>,
+    /// Connect to an edge listener, e.g. 10.0.0.5:9999.
+    #[arg(long, value_name = "host:port")]
+    connect: Option<String>,
+    /// Shared password for per-hop Noise authentication.
+    #[arg(long, value_name = "password")]
+    passwd: Option<String>,
+    /// Execute command(s) and exit; separate with ';' or newlines.
+    #[arg(
+        short = 'c',
+        long = "command",
+        value_name = "commands",
+        conflicts_with = "script"
+    )]
+    command: Option<String>,
+    /// Read batch commands from a file.
+    #[arg(long, value_name = "file")]
+    script: Option<PathBuf>,
+    /// Emit machine-readable JSONL on stdout; human output goes to stderr.
+    #[arg(long)]
+    json: bool,
+    /// Keep listeners open after a batch finishes.
+    #[arg(long)]
+    stay: bool,
+    /// Do not print the interactive banner.
+    #[arg(long = "no-banner")]
+    no_banner: bool,
+    /// Wait until at least N nodes are connected (shorthand for `wait N`).
+    #[arg(long, value_name = "N")]
+    wait: Option<usize>,
+    /// Timeout for --wait, e.g. 30s (minimum 1s).
+    #[arg(long = "wait-timeout", value_name = "DURATION", default_value = "30s", value_parser = parse_duration)]
+    wait_timeout: Duration,
+    /// Select a node by number or id (shorthand for `enter`).
+    #[arg(long, value_name = "id|number")]
+    node: Option<String>,
+    /// Start SOCKS5 on this port for --node (shorthand for `proxy socks`).
+    #[arg(long, value_name = "port", value_parser = clap::value_parser!(u16).range(1..))]
+    socks: Option<u16>,
+    /// Forward a hub listener to rhost:rport (shorthand `forward local`).
+    #[arg(long = "forward-local", value_name = "rhost:rport:lport")]
+    forward_local: Vec<String>,
+    /// Forward an edge listener to lhost:lport (shorthand `forward remote`).
+    #[arg(long = "forward-remote", value_name = "lhost:lport:rport")]
+    forward_remote: Vec<String>,
+    /// Link transport: `tcp` (default), `ws`, or `wss`.
+    #[arg(long, value_name = "tcp|ws|wss", default_value = "tcp")]
+    transport: String,
+    /// TLS material for WSS links (server cert/key for listeners, client
+    /// trust material for dials).
+    #[command(flatten)]
+    tls: TlsArgs,
+}
+
+/// TLS options shared by hub and edge (flattened into both arg structs).
+///
+/// Only meaningful with `--transport wss`; the listener half needs
+/// `--tls-cert` + `--tls-key`, the dial half uses the trust flags. mTLS is
+/// not exposed on the CLI yet.
+#[derive(ClapArgs, Debug, Default)]
+struct TlsArgs {
+    /// Server certificate chain (PEM) for WSS listeners; requires --tls-key.
+    #[arg(long, value_name = "PEM")]
+    tls_cert: Option<PathBuf>,
+    /// Server private key (PEM) for WSS listeners; requires --tls-cert.
+    #[arg(long, value_name = "PEM")]
+    tls_key: Option<PathBuf>,
+    /// Extra CA bundle (PEM) to trust when dialing WSS; repeatable.
+    #[arg(long = "tls-ca", value_name = "PEM")]
+    tls_ca: Vec<PathBuf>,
+    /// Pin the server certificate by SHA-256 fingerprint (hex); mutually
+    /// exclusive with --tls-skip-verify.
+    #[arg(long, value_name = "SHA-256")]
+    tls_fingerprint: Option<String>,
+    /// SNI / certificate-name override for WSS dials.
+    #[arg(long, value_name = "NAME")]
+    tls_server_name: Option<String>,
+    /// Accept any server certificate (self-signed lab use); mutually
+    /// exclusive with --tls-fingerprint.
+    #[arg(long)]
+    tls_skip_verify: bool,
+}
+
+#[derive(ClapArgs, Debug)]
+struct EdgeArgs {
+    /// Listen for a hub connection, e.g. 0.0.0.0:8888.
+    #[arg(long, value_name = "host:port", conflicts_with = "connect")]
+    listen: Option<String>,
+    /// Connect to a hub listener, e.g. 10.0.0.5:9999.
+    #[arg(long, value_name = "host:port")]
+    connect: Option<String>,
+    /// Shared password for per-hop Noise authentication.
+    #[arg(long, value_name = "password")]
+    passwd: Option<String>,
+    /// Link transport: `tcp` (default), `ws`, or `wss`.
+    #[arg(long, value_name = "tcp|ws|wss", default_value = "tcp")]
+    transport: String,
+    /// TLS material for WSS links (server cert/key for listeners, client
+    /// trust material for dials).
+    #[command(flatten)]
+    tls: TlsArgs,
+}
+
+#[tokio::main]
+async fn main() {
+    let code = match Cli::parse().cmd {
+        Cmd::Hub(args) => run_hub(args).await,
+        Cmd::Edge(args) => run_edge(args).await,
+        Cmd::Ctl(args) => xproxy::ctl::run(args).await,
+        Cmd::Version => {
+            println!("xproxy {}", xproxy::VERSION);
+            0
+        }
+    };
+    std::process::exit(code);
+}
+
+async fn run_hub(args: HubArgs) -> i32 {
+    let mode = match transport_mode(&args.transport) {
+        Ok(mode) => mode,
+        Err(error) => {
+            eprintln!("[-] {error}");
+            return 2;
+        }
+    };
+    let tls = match build_tls_config(
+        mode,
+        &args.tls,
+        args.listen.is_some(),
+        args.connect.is_some(),
+    ) {
+        Ok(tls) => tls,
+        Err(error) => {
+            eprintln!("[-] {error}");
+            return 2;
+        }
+    };
+    let transport = xproxy::transport::LinkConfig {
+        mode,
+        tls,
+        ..Default::default()
+    };
+
+    let listen = match normalize_listen_for(mode, args.listen.as_deref()) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("[-] invalid --listen address: {error}");
+            return 2;
+        }
+    };
+    let connect = match normalize_connect_for(mode, args.connect.as_deref()) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("[-] invalid --connect address: {error}");
+            return 2;
+        }
+    };
+
+    let forward_local = match expand_forwards(&args.forward_local, "local") {
+        Ok(commands) => commands,
+        Err(error) => {
+            eprintln!("[-] {error}");
+            return 2;
+        }
+    };
+    let forward_remote = match expand_forwards(&args.forward_remote, "remote") {
+        Ok(commands) => commands,
+        Err(error) => {
+            eprintln!("[-] {error}");
+            return 2;
+        }
+    };
+
+    let options = ControlOptions {
+        command: args.command,
+        script: args.script,
+        json: args.json,
+        stay: args.stay,
+        no_banner: args.no_banner,
+        wait: args.wait,
+        wait_timeout: args.wait_timeout,
+        node: args.node,
+        socks: args.socks,
+        forward_local,
+        forward_remote,
+        batch: false,
+    };
+    if let Err(error) = options.validate() {
+        eprintln!("[-] {}", error.message);
+        return error.exit_code();
+    }
+
+    let config = HubConfig {
+        listen,
+        connect,
+        passwd: args.passwd,
+        transport,
+    };
+
+    run_guarded(xproxy::hub::run_control(config, options)).await
+}
+
+async fn run_edge(args: EdgeArgs) -> i32 {
+    let mode = match transport_mode(&args.transport) {
+        Ok(mode) => mode,
+        Err(error) => {
+            eprintln!("[-] {error}");
+            return 2;
+        }
+    };
+    let tls = match build_tls_config(
+        mode,
+        &args.tls,
+        args.listen.is_some(),
+        args.connect.is_some(),
+    ) {
+        Ok(tls) => tls,
+        Err(error) => {
+            eprintln!("[-] {error}");
+            return 2;
+        }
+    };
+    let transport = xproxy::transport::LinkConfig {
+        mode,
+        tls,
+        ..Default::default()
+    };
+
+    let listen = match normalize_listen_for(mode, args.listen.as_deref()) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("[-] invalid --listen address: {error}");
+            return 2;
+        }
+    };
+    let connect = match normalize_connect_for(mode, args.connect.as_deref()) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("[-] invalid --connect address: {error}");
+            return 2;
+        }
+    };
+
+    let config = EdgeConfig {
+        listen,
+        connect,
+        passwd: args.passwd,
+        transport,
+    };
+    run_guarded(xproxy::edge::run(config)).await
+}
+
+/// Race a runtime future against SIGINT/SIGTERM and map the exit codes.
+async fn run_guarded<F: Future<Output = i32>>(future: F) -> i32 {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigint = match signal(SignalKind::interrupt()) {
+            Ok(signal) => signal,
+            Err(_) => return future.await,
+        };
+        let mut sigterm = match signal(SignalKind::terminate()) {
+            Ok(signal) => signal,
+            Err(_) => return future.await,
+        };
+        tokio::select! {
+            code = future => code,
+            _ = sigint.recv() => xproxy::control::EXIT_SIGINT,
+            _ = sigterm.recv() => xproxy::control::EXIT_SIGTERM,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        future.await
+    }
+}
+
+fn normalize_opt(raw: Option<&str>) -> Result<Option<String>, String> {
+    raw.map(normalize_endpoint).transpose()
+}
+
+/// Parse the `--transport` value. `wss` is recognized but rejected with a
+/// clear message until TLS material can be configured.
+fn transport_mode(raw: &str) -> Result<xproxy::transport::TransportMode, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "tcp" => Ok(xproxy::transport::TransportMode::Tcp),
+        "ws" => Ok(xproxy::transport::TransportMode::Ws),
+        "wss" => Ok(xproxy::transport::TransportMode::Wss),
+        other => Err(format!("unknown transport {other:?} (want tcp|ws|wss)")),
+    }
+}
+
+/// Map CLI TLS flags into the transport TLS config.
+///
+/// Rules (all reported as usage errors, exit 2):
+/// * TLS flags require `--transport wss`;
+/// * listeners need a matching `--tls-cert`/`--tls-key` pair (both or
+///   neither, and required when a listener is configured);
+/// * `--tls-fingerprint` and `--tls-skip-verify` are mutually exclusive
+///   (two different trust models - no silent precedence);
+/// * referenced files must exist and contain PEM material.
+fn build_tls_config(
+    mode: xproxy::transport::TransportMode,
+    tls: &TlsArgs,
+    has_listen: bool,
+    has_connect: bool,
+) -> Result<xproxy::transport::TlsConfig, String> {
+    use xproxy::transport::{TlsClientConfig, TlsConfig, TlsServerConfig};
+
+    let any_tls_flag = tls.tls_cert.is_some()
+        || tls.tls_key.is_some()
+        || !tls.tls_ca.is_empty()
+        || tls.tls_fingerprint.is_some()
+        || tls.tls_server_name.is_some()
+        || tls.tls_skip_verify;
+    if !matches!(mode, xproxy::transport::TransportMode::Wss) {
+        if any_tls_flag {
+            return Err("--tls-* options require --transport wss".into());
+        }
+        return Ok(TlsConfig::default());
+    }
+
+    // Server half: a matching cert/key pair, required for listeners.
+    match (&tls.tls_cert, &tls.tls_key) {
+        (Some(cert), Some(key)) => {
+            check_pem_file(cert, "certificate")?;
+            check_pem_file(key, "private key")?;
+        }
+        (None, None) => {
+            if has_listen {
+                return Err("--transport wss listener requires --tls-cert and --tls-key".into());
+            }
+        }
+        _ => {
+            return Err("--tls-cert and --tls-key must be provided together".into());
+        }
+    }
+    if (tls.tls_cert.is_some() || tls.tls_key.is_some()) && !has_listen {
+        return Err(
+            "--tls-cert/--tls-key configure a WSS listener; nothing to listen on (pass --listen)"
+                .into(),
+        );
+    }
+
+    // Client half: fingerprint and skip-verify are different trust models and
+    // must never be silently combined.
+    if tls.tls_fingerprint.is_some() && tls.tls_skip_verify {
+        return Err(
+            "--tls-fingerprint and --tls-skip-verify are mutually exclusive (pick one trust mode)"
+                .into(),
+        );
+    }
+    let client = if has_connect {
+        for ca in &tls.tls_ca {
+            check_pem_file(ca, "CA bundle")?;
+        }
+        if let Some(fingerprint) = &tls.tls_fingerprint {
+            if xproxy::transport::parse_fingerprint(fingerprint).is_none() {
+                return Err(format!(
+                    "invalid --tls-fingerprint {fingerprint:?}: want 64 hex digits"
+                ));
+            }
+        }
+        Some(TlsClientConfig {
+            skip_verify: tls.tls_skip_verify,
+            ca_files: tls.tls_ca.clone(),
+            server_name: tls.tls_server_name.clone(),
+            fingerprint: tls.tls_fingerprint.clone(),
+            ..TlsClientConfig::default()
+        })
+    } else {
+        if !tls.tls_ca.is_empty() {
+            return Err("--tls-ca applies to WSS dials; nothing to dial (pass --connect)".into());
+        }
+        if tls.tls_fingerprint.is_some() || tls.tls_skip_verify || tls.tls_server_name.is_some() {
+            return Err(
+                "--tls-fingerprint/--tls-skip-verify/--tls-server-name apply to WSS dials; nothing to dial (pass --connect)".into(),
+            );
+        }
+        None
+    };
+
+    let server = match (&tls.tls_cert, &tls.tls_key) {
+        (Some(cert), Some(key)) => Some(TlsServerConfig {
+            cert_file: cert.clone(),
+            key_file: key.clone(),
+            ..TlsServerConfig::default()
+        }),
+        _ => None,
+    };
+
+    Ok(TlsConfig { client, server })
+}
+
+/// Usage-time sanity check: the file exists, is readable and holds PEM text.
+fn check_pem_file(path: &std::path::Path, what: &str) -> Result<(), String> {
+    let bytes = std::fs::read(path)
+        .map_err(|error| format!("cannot read {what} {}: {error}", path.display()))?;
+    let text = String::from_utf8_lossy(&bytes);
+    if !text.contains("-----BEGIN ") {
+        return Err(format!(
+            "{} {} does not look like a PEM file",
+            what,
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Listen addresses are always `host:port`; WS/WSS additionally reject URL
+/// schemes that would silently end up in the bind call. TCP is unchanged.
+fn normalize_listen_for(
+    mode: xproxy::transport::TransportMode,
+    raw: Option<&str>,
+) -> Result<Option<String>, String> {
+    let normalized = normalize_opt(raw)?;
+    match mode {
+        xproxy::transport::TransportMode::Tcp => Ok(normalized),
+        _ => match &normalized {
+            Some(addr) if addr.contains("://") => Err(
+                "listen address must be host:port without a URL scheme (the scheme comes from --transport)"
+                    .into(),
+            ),
+            _ => Ok(normalized),
+        },
+    }
+}
+
+/// Dial addresses: TCP keeps the existing `host:port` normalization; WS/WSS
+/// accept `ws(s)://host[:port][/path]` (path preserved) or bare `host:port`,
+/// and reject mismatched or unknown schemes.
+fn normalize_connect_for(
+    mode: xproxy::transport::TransportMode,
+    raw: Option<&str>,
+) -> Result<Option<String>, String> {
+    let raw = match raw {
+        None => return Ok(None),
+        Some(raw) => raw,
+    };
+    match mode {
+        xproxy::transport::TransportMode::Tcp => normalize_endpoint(raw).map(Some),
+        _ => {
+            let cfg = xproxy::transport::LinkConfig {
+                mode,
+                ..Default::default()
+            };
+            cfg.normalize_connect_address(raw)
+                .map(Some)
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// Expand repeatable `--forward-local`/`--forward-remote` specs into commands.
+///
+/// Each spec is `host:port:port`; the command name selects which port is the
+/// listener. IPv4 (or a hostname without colons) is required because `:` is the
+/// field separator; use `-c` for bracketed IPv6.
+fn expand_forwards(specs: &[String], kind: &str) -> Result<Vec<String>, String> {
+    specs
+        .iter()
+        .map(|spec| {
+            let parts: Vec<&str> = spec.split(':').collect();
+            if parts.len() != 3 || parts.iter().any(|part| part.is_empty()) {
+                return Err(format!(
+                    "--forward-{kind} wants host:port:port, got {spec:?}"
+                ));
+            }
+            Ok(format!(
+                "forward {kind} {} {} {}",
+                parts[0], parts[1], parts[2]
+            ))
+        })
+        .collect()
+}
+
+fn normalize_endpoint(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("want host:port".into());
+    }
+    let (host, port) = if let Some(rest) = raw.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| "want [ipv6]:port".to_string())?;
+        let port = tail
+            .strip_prefix(':')
+            .ok_or_else(|| "want [ipv6]:port".to_string())?;
+        (host.to_string(), port)
+    } else {
+        let (host, port) = raw
+            .rsplit_once(':')
+            .ok_or_else(|| "want host:port".to_string())?;
+        (host.to_string(), port)
+    };
+    if host.is_empty() {
+        return Err("host must not be empty".into());
+    }
+    let port: u16 = port
+        .parse()
+        .map_err(|_| "port must be between 1 and 65535".to_string())?;
+    if port == 0 {
+        return Err("port must be between 1 and 65535".into());
+    }
+    Ok(if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    })
+}
+
+fn parse_duration(raw: &str) -> Result<Duration, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("duration must not be empty".into());
+    }
+    let split = raw
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(raw.len());
+    let (number, unit) = raw.split_at(split);
+    let value: f64 = number
+        .parse()
+        .map_err(|_| format!("invalid duration {raw:?}"))?;
+    let seconds = match unit {
+        "" | "s" => value,
+        "ms" => value / 1_000.0,
+        "m" => value * 60.0,
+        "h" => value * 3_600.0,
+        _ => {
+            return Err(format!(
+                "invalid duration unit {unit:?} (want s, ms, m or h)"
+            ))
+        }
+    };
+    if !seconds.is_finite() || seconds < 0.0 {
+        return Err(format!("invalid duration {raw:?}"));
+    }
+    Ok(Duration::from_secs_f64(seconds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_endpoints() {
+        assert_eq!(normalize_endpoint(" 1.2.3.4:80 ").unwrap(), "1.2.3.4:80");
+        assert_eq!(normalize_endpoint("[::1]:80").unwrap(), "[::1]:80");
+        assert!(normalize_endpoint("host").is_err());
+        assert!(normalize_endpoint(":80").is_err());
+        assert!(normalize_endpoint("host:0").is_err());
+        assert!(normalize_endpoint("host:99999").is_err());
+    }
+
+    #[test]
+    fn parses_transport_modes() {
+        use xproxy::transport::TransportMode;
+        assert!(matches!(transport_mode("tcp").unwrap(), TransportMode::Tcp));
+        assert!(matches!(transport_mode("WS").unwrap(), TransportMode::Ws));
+        // wss is now a real mode (TLS options validated separately).
+        assert!(matches!(transport_mode("wss").unwrap(), TransportMode::Wss));
+        assert!(transport_mode("quic").is_err());
+    }
+
+    #[test]
+    fn ws_connect_addresses_are_validated() {
+        use xproxy::transport::TransportMode;
+        let cfg = xproxy::transport::LinkConfig {
+            mode: TransportMode::Ws,
+            ..Default::default()
+        };
+        // URL form preserved verbatim, path intact.
+        assert_eq!(
+            cfg.normalize_connect_address("ws://10.0.0.5:9999/sub")
+                .unwrap(),
+            "ws://10.0.0.5:9999/sub"
+        );
+        // Bare host:port canonicalized (default port applies when omitted).
+        assert_eq!(
+            cfg.normalize_connect_address("10.0.0.5:9999").unwrap(),
+            "10.0.0.5:9999"
+        );
+        assert_eq!(
+            cfg.normalize_connect_address("example.test").unwrap(),
+            "example.test:80"
+        );
+        assert_eq!(
+            cfg.normalize_connect_address("[2001:db8::1]:9000").unwrap(),
+            "[2001:db8::1]:9000"
+        );
+        // Mismatched / unknown schemes rejected.
+        assert!(cfg
+            .normalize_connect_address("wss://10.0.0.5:9999")
+            .is_err());
+        assert!(cfg
+            .normalize_connect_address("http://10.0.0.5:9999")
+            .is_err());
+        assert!(cfg.normalize_connect_address("10.0.0.5:0").is_err());
+        // TCP unchanged: bare form only.
+        let tcp = xproxy::transport::LinkConfig {
+            mode: TransportMode::Tcp,
+            ..Default::default()
+        };
+        assert_eq!(
+            tcp.normalize_connect_address("10.0.0.5:9999").unwrap(),
+            "10.0.0.5:9999"
+        );
+        assert!(tcp.normalize_connect_address("ws://10.0.0.5:9999").is_err());
+    }
+
+    #[test]
+    fn ws_listen_addresses_reject_schemes() {
+        use xproxy::transport::TransportMode;
+        let cfg = xproxy::transport::LinkConfig {
+            mode: TransportMode::Ws,
+            ..Default::default()
+        };
+        cfg.validate_listen_address("127.0.0.1:9000").unwrap();
+        assert!(cfg.validate_listen_address("ws://127.0.0.1:9000").is_err());
+        // TCP listen stays on the existing normalization path (no new checks).
+        let tcp = xproxy::transport::LinkConfig {
+            mode: TransportMode::Tcp,
+            ..Default::default()
+        };
+        tcp.validate_listen_address("127.0.0.1:9000").unwrap();
+    }
+
+    #[test]
+    fn expands_forward_shorthand() {
+        assert_eq!(
+            expand_forwards(&["10.0.0.5:80:18080".to_string()], "local").unwrap(),
+            vec!["forward local 10.0.0.5 80 18080"]
+        );
+        assert_eq!(
+            expand_forwards(&["10.0.0.5:80:18081".to_string()], "remote").unwrap(),
+            vec!["forward remote 10.0.0.5 80 18081"]
+        );
+        assert!(expand_forwards(&["10.0.0.5:80".to_string()], "local").is_err());
+        assert!(expand_forwards(&[":80:18080".to_string()], "local").is_err());
+    }
+
+    #[test]
+    fn parses_durations() {
+        assert_eq!(parse_duration("30s").unwrap(), Duration::from_secs(30));
+        assert_eq!(parse_duration("30").unwrap(), Duration::from_secs(30));
+        assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));
+        assert_eq!(parse_duration("2m").unwrap(), Duration::from_secs(120));
+        assert!(parse_duration("1d").is_err());
+        assert!(parse_duration("").is_err());
+    }
+}

@@ -1,0 +1,8 @@
+.DS_Store
+.vscode
+.idea
+release
+debug
+TODO
+/target
+**/*.rs.bk

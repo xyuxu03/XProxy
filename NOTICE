@@ -1,0 +1,12 @@
+XProxy
+Copyright (c) 2026 Xyuxu
+
+This project is an independent implementation of a tree-shaped multi-hop
+proxy. Its early structure was informed by Venom (MIT), and its transport
+layer references ideas from chisel (MIT).
+
+Venom: https://github.com/Dliv3/Venom
+chisel: https://github.com/jpillora/chisel
+
+The protocol, encryption, transport, and control plane in this repository are
+implemented and maintained by the XProxy authors.

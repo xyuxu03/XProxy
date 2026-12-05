@@ -1,0 +1,8 @@
+target
+release
+debug
+.git
+.github
+.idea
+.vscode
+*.log

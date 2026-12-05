@@ -1,0 +1,104 @@
+name: xproxy-docker-test
+
+services:
+  target:
+    image: nginx:alpine
+    volumes:
+      - ./.tmp/index.html:/usr/share/nginx/html/index.html:ro
+    networks:
+      xproxy:
+        ipv4_address: 172.28.0.10
+    ports:
+      - "${TARGET_HOST_PORT:-28080}:80"
+
+  edge1:
+    build:
+      context: ../..
+      dockerfile: tests/docker/Dockerfile
+      args:
+        RUST_IMAGE: ${RUST_IMAGE:-rust:1.100-alpine}
+    command:
+      - edge
+      - --listen
+      - 0.0.0.0:9999
+      - --passwd
+      - test
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+    networks:
+      xproxy:
+        ipv4_address: 172.28.0.11
+    ports:
+      - "${EDGE1_PORT:-29999}:9999"
+
+  edge2:
+    build:
+      context: ../..
+      dockerfile: tests/docker/Dockerfile
+      args:
+        RUST_IMAGE: ${RUST_IMAGE:-rust:1.100-alpine}
+    command:
+      - edge
+      - --connect
+      - edge1:9999
+      - --passwd
+      - test
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - ./.tmp/pull-source.bin:/test/pull-source.bin:ro
+    depends_on:
+      - edge1
+    networks:
+      xproxy:
+        ipv4_address: 172.28.0.12
+    ports:
+      - "${REMOTE_PORT:-28082}:${REMOTE_PORT:-28082}"
+
+  hub:
+    build:
+      context: ../..
+      dockerfile: tests/docker/Dockerfile
+      args:
+        RUST_IMAGE: ${RUST_IMAGE:-rust:1.100-alpine}
+    command:
+      - hub
+      - --connect
+      - edge1:9999
+      - --passwd
+      - test
+      - --wait
+      - "2"
+      - --wait-timeout
+      - "30s"
+      - --node
+      - "edge@edge1:9999"
+      - --socks
+      - "${SOCKS_PORT:-21080}"
+      - -c
+      - >-
+        forward local 172.28.0.10 80 ${LOCAL_PORT:-28081};
+        forward remote 172.28.0.10 80 ${REMOTE_PORT:-28082};
+        file push /test/push-source.bin /tmp/xproxy-push.bin;
+        file pull /test/pull-source.bin /tmp/xproxy-pull.bin
+      - --stay
+      - --json
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - ./.tmp/push-source.bin:/test/push-source.bin:ro
+    depends_on:
+      - edge1
+      - target
+    networks:
+      xproxy:
+        ipv4_address: 172.28.0.13
+    ports:
+      - "${LOCAL_PORT:-28081}:${LOCAL_PORT:-28081}"
+
+networks:
+  xproxy:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
