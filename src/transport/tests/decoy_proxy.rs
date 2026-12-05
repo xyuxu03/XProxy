@@ -12,8 +12,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::transport::config::{DecoyBackend, DecoyConfig, LinkConfig, TransportMode};
 use crate::transport::decoy_proxy::{
-    forwardable_headers, is_hop_by_hop, parse_chunk_size, parse_request_head, run_decoy_request,
-    DecoyTimeouts, ProxyError, ReqBody, ReqHead,
+    backend_authority, build_backend_request, forwardable_headers, is_hop_by_hop, parse_chunk_size,
+    parse_request_head, parse_response_head, run_decoy_request, DecoyTimeouts, ProxyError, ReqBody,
+    ReqHead, RespBody, MAX_HEAD,
 };
 use crate::transport::ws::DecoyRequest;
 use crate::transport::{Transport, XT};
@@ -165,6 +166,36 @@ async fn proxy_once(
     response
 }
 
+/// Spawn the decoy proxy task over a duplex pair and return the client half
+/// for step-by-step (interactive) request writing.
+async fn spawn_proxy(
+    head: &str,
+    remainder: &[u8],
+    backend_port: u16,
+    timeouts: DecoyTimeouts,
+) -> tokio::io::DuplexStream {
+    let (client_side, proxy_side) = tokio::io::duplex(256 * 1024);
+    let decoy = DecoyConfig {
+        backend: Some(DecoyBackend {
+            host: "127.0.0.1".into(),
+            port: backend_port,
+        }),
+        ..DecoyConfig::default()
+    };
+    let request = DecoyRequest {
+        io: Box::new(proxy_side),
+        peer: "127.0.0.1:64999".parse().unwrap(),
+        head: Bytes::from(head.to_owned()),
+        remainder: Bytes::from(remainder.to_vec()),
+        decoy,
+        cfg: Arc::new(LinkConfig::new(TransportMode::Ws)),
+        timeouts,
+    };
+    let permit: OwnedSemaphorePermit = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
+    tokio::spawn(run_decoy_request(request, permit));
+    client_side
+}
+
 // ---------------------------------------------------------------------------
 // pure parsing
 
@@ -182,13 +213,167 @@ fn parses_simple_get_with_query() {
 
 #[test]
 fn parses_length_and_chunked_bodies() {
-    let req = parse_request_head(b"POST /p HTTP/1.1\r\nContent-Length: 5\r\n\r\n").unwrap();
+    let req =
+        parse_request_head(b"POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\n").unwrap();
     assert_eq!(body_of(&req), ReqBody::Length(5));
 
     let req =
-        parse_request_head(b"POST /p HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        parse_request_head(b"POST /p HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .unwrap();
     assert!(matches!(body_of(&req), ReqBody::Chunked));
+    assert!(req.version_11);
+
+    // Transfer-Encoding is an HTTP/1.1 coding: HTTP/1.0 requests may not
+    // declare it at all.
+    assert_eq!(
+        parse_request_head(b"POST /p HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap_err(),
+        ProxyError::BadRequest
+    );
+}
+
+#[test]
+fn transfer_encoding_rules_are_strict_on_both_legs() {
+    // Duplicate TE headers are rejected even when both say chunked.
+    assert_eq!(
+        parse_request_head(
+            b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        .unwrap_err(),
+        ProxyError::BadRequest
+    );
+    // Mixed codings across two headers: rejected.
+    assert_eq!(
+        parse_request_head(
+            b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        .unwrap_err(),
+        ProxyError::BadRequest
+    );
+    // One header listing several codings: rejected (value must be exactly
+    // `chunked`).
+    assert_eq!(
+        parse_request_head(
+            b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"
+        )
+        .unwrap_err(),
+        ProxyError::BadRequest
+    );
+    // The same strictness for backend responses (502, not 400).
+    assert_eq!(
+        parse_response_head(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        .unwrap_err(),
+        ProxyError::BadGateway
+    );
+    assert_eq!(
+        parse_response_head(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        .unwrap_err(),
+        ProxyError::BadGateway
+    );
+    assert_eq!(
+        parse_response_head(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n").unwrap_err(),
+        ProxyError::BadGateway
+    );
+    // Chunked on an HTTP/1.0 backend response is malformed too.
+    assert_eq!(
+        parse_response_head(b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap_err(),
+        ProxyError::BadGateway
+    );
+    // OWS and case around the value are tolerated.
+    let resp =
+        parse_response_head(b"HTTP/1.1 200 OK\r\nTransfer-Encoding:  Chunked \r\n\r\n").unwrap();
+    assert_eq!(resp.body, RespBody::Chunked);
+}
+
+#[test]
+fn host_header_rules() {
+    // HTTP/1.1 requires exactly one Host.
+    assert_eq!(
+        parse_request_head(b"GET / HTTP/1.1\r\n\r\n").unwrap_err(),
+        ProxyError::BadRequest
+    );
+    // Duplicate Host is rejected for ANY version.
+    assert_eq!(
+        parse_request_head(b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").unwrap_err(),
+        ProxyError::BadRequest
+    );
+    assert_eq!(
+        parse_request_head(b"GET / HTTP/1.0\r\nHost: a\r\nHost: b\r\n\r\n").unwrap_err(),
+        ProxyError::BadRequest
+    );
+    // Empty Host value is rejected for any version that sends one.
+    assert_eq!(
+        parse_request_head(b"GET / HTTP/1.1\r\nHost: \r\n\r\n").unwrap_err(),
+        ProxyError::BadRequest
+    );
+    // HTTP/1.0 may omit Host entirely (the backend leg supplies one).
+    let req = parse_request_head(b"GET / HTTP/1.0\r\n\r\n").unwrap();
     assert!(!req.version_11);
+}
+
+#[test]
+fn expect_header_rules() {
+    // Exactly one Expect: 100-continue is recognized.
+    let req = parse_request_head(
+        b"POST / HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n",
+    )
+    .unwrap();
+    assert!(req.expect_continue);
+
+    // Any other Expect value is refused with 417 semantics.
+    assert_eq!(
+        parse_request_head(b"POST / HTTP/1.1\r\nHost: h\r\nExpect: 200-ok\r\n\r\n").unwrap_err(),
+        ProxyError::ExpectationFailed
+    );
+    // Duplicate Expect headers are ambiguous.
+    assert_eq!(
+        parse_request_head(
+            b"POST / HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nExpect: 100-continue\r\n\r\n"
+        )
+        .unwrap_err(),
+        ProxyError::BadRequest
+    );
+}
+
+#[test]
+fn backend_request_supplies_configured_host_when_client_omits_it() {
+    let backend = DecoyBackend {
+        host: "decoy.test".into(),
+        port: 8080,
+    };
+    // HTTP/1.0 without Host: the unified HTTP/1.1 request gets the authority.
+    let req = parse_request_head(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+    let text = String::from_utf8(build_backend_request(&req, 0, &backend).to_vec()).unwrap();
+    assert!(
+        text.starts_with("GET / HTTP/1.1\r\nHost: decoy.test:8080\r\n"),
+        "{text:?}"
+    );
+    assert!(text.contains("Connection: close"), "{text:?}");
+
+    // A client Host is passed through and never overwritten.
+    let req = parse_request_head(b"GET / HTTP/1.1\r\nHost: client.test\r\n\r\n").unwrap();
+    let text = String::from_utf8(build_backend_request(&req, 0, &backend).to_vec()).unwrap();
+    assert!(text.contains("Host: client.test\r\n"), "{text:?}");
+    assert!(!text.contains("decoy.test"), "{text:?}");
+
+    // Default port 80 renders a bare host; IPv6 gets brackets.
+    assert_eq!(
+        backend_authority(&DecoyBackend {
+            host: "decoy.test".into(),
+            port: 80
+        }),
+        "decoy.test"
+    );
+    assert_eq!(
+        backend_authority(&DecoyBackend {
+            host: "::1".into(),
+            port: 8080
+        }),
+        "[::1]:8080"
+    );
 }
 
 #[test]
@@ -273,7 +458,7 @@ fn rejects_smuggling_shapes() {
 #[test]
 fn oversized_content_length_answers_413_at_parse_time() {
     let head = format!(
-        "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: h\r\nContent-Length: {}\r\n\r\n",
         1024 * 1024 + 1
     );
     assert_eq!(
@@ -704,5 +889,296 @@ async fn ws_upgrade_and_decoy_proxy_share_one_listener() -> anyhow::Result<()> {
     assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text:?}");
     assert!(text.ends_with("decoy!"), "{text:?}");
     assert_eq!(recorded.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// hardening regressions
+
+/// A hostile chunk size that overflows the naive `out.len() + size` check must
+/// answer 413 without panicking or attempting a huge allocation.
+#[tokio::test]
+async fn chunked_size_overflow_is_capped_not_panicking() {
+    let (port, recorded) = spawn_backend(Arc::new(|_req: &Recorded| {
+        panic!("backend must never be contacted for an oversized body");
+    }))
+    .await;
+
+    // One small chunk, then a size line of u64::MAX.
+    let remainder = b"5\r\nhello\r\nffffffffffffffff\r\n".to_vec();
+    let response = proxy_once(
+        "POST /overflow HTTP/1.1\r\nHost: probe.test\r\nTransfer-Encoding: chunked\r\n\r\n",
+        &remainder,
+        port,
+        fast_timeouts(),
+    )
+    .await;
+    let text = String::from_utf8_lossy(&response).to_string();
+    assert!(
+        text.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
+        "{text:?}"
+    );
+    assert!(recorded.lock().unwrap().is_empty());
+}
+
+/// After the final response head reached the client, a later failure (here an
+/// illegal chunk size inside a valid 200 chunked response) may only close the
+/// connection — never append a synthesized second response.
+#[tokio::test]
+async fn no_second_response_after_final_head_started() {
+    let (port, _) = spawn_backend(Arc::new(|_req: &Recorded| {
+        // Valid chunked 200 head, one good chunk, then garbage chunk sizes.
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\nzz\r\nzz\r\n".to_vec()
+    }))
+    .await;
+
+    let response = proxy_once(
+        "GET /broken-chunks HTTP/1.1\r\nHost: probe.test\r\n\r\n",
+        b"",
+        port,
+        fast_timeouts(),
+    )
+    .await;
+    let text = String::from_utf8_lossy(&response).to_string();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text:?}");
+    // Exactly one status line, and it is not a synthesized 502.
+    assert_eq!(
+        text.matches("HTTP/1.1").count(),
+        1,
+        "double response: {text:?}"
+    );
+    assert!(!text.contains("Bad Gateway"), "{text:?}");
+    // The good chunk was still relayed before the connection closed.
+    assert!(text.contains("hello"), "{text:?}");
+}
+
+/// `Expect: 100-continue` with the body already buffered in the remainder:
+/// the interim 100 goes out before the body is consumed, then the final
+/// response — never two final responses.
+#[tokio::test]
+async fn expect_100_continue_with_body_already_buffered() {
+    let (port, recorded) = spawn_backend(Arc::new(|req: &Recorded| {
+        assert_eq!(req.body, b"hello world", "{}", req.head);
+        assert!(
+            req.head.to_ascii_lowercase().contains("content-length: 11"),
+            "{}",
+            req.head
+        );
+        assert!(
+            !req.head.to_ascii_lowercase().contains("expect"),
+            "Expect must not reach the backend: {}",
+            req.head
+        );
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()
+    }))
+    .await;
+
+    let response = proxy_once(
+        "POST /release-body HTTP/1.1\r\nHost: probe.test\r\nExpect: 100-continue\r\nContent-Length: 11\r\n\r\n",
+        b"hello world",
+        port,
+        fast_timeouts(),
+    )
+    .await;
+    let text = String::from_utf8_lossy(&response).to_string();
+    assert!(
+        text.starts_with("HTTP/1.1 100 Continue\r\n\r\n"),
+        "interim missing: {text:?}"
+    );
+    // Exactly one interim (100) and one final (200).
+    assert_eq!(text.matches("HTTP/1.1").count(), 2, "{text:?}");
+    assert!(text.ends_with("ok"), "{text:?}");
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+}
+
+/// `Expect: 100-continue` where the client actually waits for the interim
+/// before sending the body: the 100 must arrive unprompted, the late body is
+/// forwarded, and the exchange finishes with a single final response.
+#[tokio::test]
+async fn expect_100_continue_client_waits_then_sends_body() {
+    let (port, recorded) = spawn_backend(Arc::new(|req: &Recorded| {
+        assert_eq!(req.body, b"late-body", "{}", req.head);
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nafter".to_vec()
+    }))
+    .await;
+
+    let head = "POST /wait HTTP/1.1\r\nHost: probe.test\r\nExpect: 100-continue\r\nContent-Length: 9\r\n\r\n";
+    // The head was already consumed by the listener read (DecoyRequest.head):
+    // the duplex socket starts right after it, so nothing is written first.
+    let mut client = spawn_proxy(head, b"", port, fast_timeouts()).await;
+
+    // The interim response must arrive before any body is sent.
+    let mut interim = vec![0u8; "HTTP/1.1 100 Continue\r\n\r\n".len()];
+    client
+        .read_exact(&mut interim)
+        .await
+        .expect("read interim 100");
+    assert_eq!(interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+    // Now the client releases its body.
+    client
+        .write_all(b"late-body")
+        .await
+        .expect("write late body");
+    let mut response = Vec::new();
+    client
+        .read_to_end(&mut response)
+        .await
+        .expect("read final response");
+    let text = String::from_utf8_lossy(&response).to_string();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text:?}");
+    assert!(text.ends_with("after"), "{text:?}");
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+}
+
+/// An Expect value the proxy cannot satisfy answers 417 immediately — before
+/// the body is read and before the backend is ever contacted.
+#[tokio::test]
+async fn unsupported_expect_answers_417_before_backend() {
+    let (port, recorded) = spawn_backend(Arc::new(|_req: &Recorded| {
+        panic!("backend must never be contacted for an unsupported Expect");
+    }))
+    .await;
+
+    let response = proxy_once(
+        "POST /expect-odd HTTP/1.1\r\nHost: probe.test\r\nExpect: 200-ok\r\nContent-Length: 5\r\n\r\n",
+        b"",
+        port,
+        fast_timeouts(),
+    )
+    .await;
+    let text = String::from_utf8_lossy(&response).to_string();
+    assert!(
+        text.starts_with("HTTP/1.1 417 Expectation Failed\r\n"),
+        "{text:?}"
+    );
+    assert!(recorded.lock().unwrap().is_empty());
+}
+
+/// The response-head cap is enforced against the found terminator position:
+/// an exactly-`MAX_HEAD` head passes, one byte more is refused with 502.
+#[tokio::test]
+async fn response_head_cap_boundary() {
+    let fixed = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Pad: ".len() + 2 + 2;
+    let pad = MAX_HEAD - fixed;
+
+    let (live_port, _) = spawn_backend(Arc::new(move |_req: &Recorded| {
+        let mut head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Pad: {}\r\n\r\n",
+            "x".repeat(pad)
+        )
+        .into_bytes();
+        head.extend_from_slice(b"ok");
+        head
+    }))
+    .await;
+    let exact = proxy_once(
+        "GET /cap HTTP/1.1\r\nHost: probe.test\r\n\r\n",
+        b"",
+        live_port,
+        fast_timeouts(),
+    )
+    .await;
+    let text = String::from_utf8_lossy(&exact).to_string();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text:?}");
+    assert!(text.ends_with("ok"), "{text:?}");
+    // The full padded head was forwarded (not truncated, not replaced by 502).
+    assert!(
+        text.contains(&format!("X-Pad: {}\r\n", "x".repeat(pad))),
+        "padded header lost: {text:?}"
+    );
+
+    let (over_port, _) = spawn_backend(Arc::new(move |_req: &Recorded| {
+        let mut head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Pad: {}\r\n\r\n",
+            "x".repeat(pad + 1)
+        )
+        .into_bytes();
+        head.extend_from_slice(b"ok");
+        head
+    }))
+    .await;
+    let over = proxy_once(
+        "GET /cap HTTP/1.1\r\nHost: probe.test\r\n\r\n",
+        b"",
+        over_port,
+        fast_timeouts(),
+    )
+    .await;
+    let text = String::from_utf8_lossy(&over).to_string();
+    assert!(
+        text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+        "over-cap head must be refused: {text:?}"
+    );
+}
+
+/// Same boundary for the inbound request head: exactly-`MAX_HEAD` is proxied,
+/// one byte more is dropped without any response.
+#[tokio::test]
+async fn request_head_cap_boundary() -> anyhow::Result<()> {
+    let (port, _recorded) = spawn_backend(Arc::new(|_req: &Recorded| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\ncap-ok".to_vec()
+    }))
+    .await;
+
+    let decoy = DecoyConfig {
+        backend: Some(DecoyBackend {
+            host: "127.0.0.1".into(),
+            port,
+        }),
+        ..DecoyConfig::default()
+    };
+    let transport = XT::new(LinkConfig {
+        decoy,
+        ..LinkConfig::new(TransportMode::Ws)
+    })?;
+    let listener = transport.bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((link, _)) => spawn_link_echo(link),
+                Err(_) => return,
+            }
+        }
+    });
+
+    // Exactly at the cap: accepted and proxied.
+    let prefix = "GET /cap HTTP/1.1\r\nHost: probe\r\nX-Pad: ";
+    let head = format!(
+        "{prefix}{}\r\n\r\n",
+        "x".repeat(MAX_HEAD - prefix.len() - 4)
+    );
+    assert_eq!(head.len(), MAX_HEAD);
+    let mut raw = tokio::net::TcpStream::connect(addr).await?;
+    raw.write_all(head.as_bytes()).await?;
+    let mut response = Vec::new();
+    raw.read_to_end(&mut response).await?;
+    let text = String::from_utf8_lossy(&response).to_string();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text:?}");
+    assert!(text.ends_with("cap-ok"), "{text:?}");
+
+    // One byte over the cap: the connection closes with no HTTP response.
+    let head = format!(
+        "{prefix}{}\r\n\r\n",
+        "x".repeat(MAX_HEAD - prefix.len() - 3)
+    );
+    assert_eq!(head.len(), MAX_HEAD + 1);
+    let mut raw = tokio::net::TcpStream::connect(addr).await?;
+    raw.write_all(head.as_bytes()).await?;
+    let mut buf = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        let mut chunk = [0u8; 1024];
+        match tokio::time::timeout_at(deadline, raw.read(&mut chunk)).await {
+            Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+            Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    assert!(
+        buf.is_empty(),
+        "over-cap request head must be dropped silently, got {:?}",
+        String::from_utf8_lossy(&buf)
+    );
     Ok(())
 }

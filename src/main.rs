@@ -785,6 +785,16 @@ mod tests {
             "http://host:0",
             "http://host:99999",
             "example.test:8080",
+            // Garbage after the closing bracket is rejected, not dropped.
+            "http://[::1]junk",
+            "http://[::1]:80x",
+            // Bracketed authorities must be real IPv6 addresses.
+            "http://[zz::1]:80",
+            "http://[999.1.1.1]:80",
+            // Host characters that cannot appear in a valid authority.
+            "http://exa mple.test",
+            "http://back\\slash.test",
+            "http://host%zone.test",
         ] {
             assert!(
                 build_decoy_config(TransportMode::Ws, true, Some(url)).is_err(),

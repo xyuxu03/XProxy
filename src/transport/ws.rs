@@ -227,15 +227,23 @@ pub(crate) async fn accept_or_decoy(
 
 type RawHead = (String, Vec<(String, String)>);
 
+/// Cap on an inbound HTTP request head before it is parsed.
+const REQUEST_HEAD_CAP: usize = 16 * 1024;
+
 /// Read a bounded HTTP request head; `None` when the peer sends garbage,
 /// exceeds the size cap or times out. Returns the head bytes, any body bytes
-/// already read with them, and the parsed head.
+/// already read with them, and the parsed head. The cap is re-checked once
+/// the terminator is found: the pre-read `buf.len()` guard alone would allow
+/// one extra read chunk past the limit.
 async fn read_request_head(io: &mut dyn AsyncReadWrite) -> Option<(Bytes, Bytes, RawHead)> {
     let mut buf = BytesMut::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(pos) = find(&buf, b"\r\n\r\n") {
+            if pos + 4 > REQUEST_HEAD_CAP {
+                return None;
+            }
             let head = buf.split_to(pos + 4).freeze();
             // Bytes after the head terminator belong to the request body;
             // they must survive for the decoy reverse proxy.
@@ -243,7 +251,7 @@ async fn read_request_head(io: &mut dyn AsyncReadWrite) -> Option<(Bytes, Bytes,
             let parsed = parse_head(&head)?;
             return Some((head, remainder, parsed));
         }
-        if buf.len() > 16 * 1024 {
+        if buf.len() > REQUEST_HEAD_CAP {
             return None;
         }
         let read = tokio::time::timeout_at(deadline, io.read(&mut chunk)).await;
