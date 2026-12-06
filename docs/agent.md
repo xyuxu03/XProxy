@@ -43,7 +43,7 @@ Before reading any request the hub emits `hello`. Once every requested listener
 is bound it emits `ready`. Both are events:
 
 ```json
-{"v":1,"type":"event","event":"hello","data":{"version":"3.0.0","protocol":1,"commands":["topo","topology","wait","enter","leave","show","label","bind","dial","ssh","exec","file push","file pull","proxy socks","forward local","forward remote","tunnel list","tunnel close","help","exit"]}}
+{"v":1,"type":"event","event":"hello","data":{"version":"3.2.0","protocol":1,"commands":["topo","topology","wait","enter","leave","show","label","bind","dial","ssh","exec","file push","file pull","proxy socks","forward local","forward remote","tunnel list","tunnel close","help","exit"]}}
 {"v":1,"type":"event","event":"ready","data":{"listen":"127.0.0.1:1080"}}
 ```
 

@@ -7,7 +7,7 @@ multiplexed with yamux. Linux releases are static musl binaries; the Windows
 release is a PE with a statically linked CRT and still uses system DLLs. Neither
 depends on OpenSSL.
 
-Version: **3.0.0**.
+Version: **3.2.0**.
 
 > Use XProxy only on systems where you have explicit authorization.
 
@@ -127,7 +127,7 @@ xproxy version
 | `xproxy edge` | Start an edge listener or outbound connection. |
 | `xproxy ctl port-reuse start` | Send the port-reuse start trigger `rkon`. |
 | `xproxy ctl port-reuse stop` | Send the port-reuse stop trigger `rkoff`. |
-| `xproxy version` | Print `xproxy 3.0.0`. |
+| `xproxy version` | Print `xproxy 3.2.0`. |
 
 ### Hub flags
 

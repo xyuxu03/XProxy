@@ -5,7 +5,7 @@ edge 逐级接入形成树形拓扑；每一跳独立 Noise 加密，业务流�
 Linux 发布为静态 musl 单二进制；Windows 发布为静态 CRT 的 PE（仍依赖系统
 DLL）。两端均不依赖 OpenSSL。
 
-版本：**3.0.0**。
+版本：**3.2.0**。
 
 > 仅在获得明确授权的系统上使用 XProxy。
 
@@ -119,7 +119,7 @@ xproxy version
 | `xproxy edge` | 启动 edge 监听或出站连接。 |
 | `xproxy ctl port-reuse start` | 发送端口复用启动触发串 `rkon`。 |
 | `xproxy ctl port-reuse stop` | 发送端口复用停止触发串 `rkoff`。 |
-| `xproxy version` | 输出 `xproxy 3.0.0`。 |
+| `xproxy version` | 输出 `xproxy 3.2.0`。 |
 
 ### Hub 参数
 

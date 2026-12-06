@@ -258,7 +258,7 @@ Windows Ctrl-C/Break maps to 130 and console close/logoff/shutdown to 143.
 JSONL uses one object per line with `v=1`:
 
 ```json
-{"v":1,"type":"event","event":"hello","data":{"version":"3.0.0","protocol":1}}
+{"v":1,"type":"event","event":"hello","data":{"version":"3.2.0","protocol":1}}
 {"v":1,"type":"event","event":"ready","data":{"listen":"127.0.0.1:1080"}}
 {"v":1,"type":"event","event":"edge.online","data":{"edge":1,"id":"<peer-id>","label":"edge@example"}}
 {"v":1,"type":"event","event":"edge.offline","data":{"edge":1,"id":"<peer-id>"}}
