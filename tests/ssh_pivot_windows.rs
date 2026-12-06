@@ -379,6 +379,9 @@ async fn ssh_pivot_attaches_edge_and_socks_reaches_target_on_windows() {
             &["/inheritance:r", "/grant", "Administrators:F", "/grant", "SYSTEM:F"],
         )?;
 
+        // Pin the exact authorized_keys file instead of relying on the
+        // Win32 account-specific default lookup. StrictModes still checks
+        // its owner and ACEs; this only removes lookup ambiguity.
         let sshd_config = base.join("sshd_config");
         std::fs::write(
             &sshd_config,
@@ -386,6 +389,7 @@ async fn ssh_pivot_attaches_edge_and_socks_reaches_target_on_windows() {
                 "Port {sshd_port}\n\
                  ListenAddress 127.0.0.1\n\
                  HostKey {}\n\
+                 AuthorizedKeysFile {}\n\
                  PubkeyAuthentication yes\n\
                  PasswordAuthentication no\n\
                  KbdInteractiveAuthentication no\n\
@@ -397,6 +401,7 @@ async fn ssh_pivot_attaches_edge_and_socks_reaches_target_on_windows() {
                  StrictModes yes\n\
                  LogLevel DEBUG3\n",
                 host_key.display(),
+                admin_path.display(),
             ),
         )
         .map_err(|error| format!("write sshd config: {error}"))?;
