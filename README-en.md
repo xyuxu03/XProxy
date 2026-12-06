@@ -1,43 +1,54 @@
 <div align="center">
-  <img src=".github/assets/xproxy-cover.png" alt="XProxy — One binary. Every hop." width="100%">
+  <h1>XProxy</h1>
+  <p><strong>Tree-shaped multi-hop proxy for authorized security testing</strong></p>
 </div>
 
 <p align="center">
-  <a href="#quick-start">Quick start</a> •
-  <a href="#capabilities">Capabilities</a> •
-  <a href="docs/agent.md">Docs</a> •
-  <a href="https://github.com/xyuxu03/XProxy/releases">Download</a> •
-  <a href="README.md">简体中文</a>
+  <a href="https://github.com/xyuxu03/XProxy/releases"><img src="https://img.shields.io/github/v/release/xyuxu03/XProxy?style=flat-square" alt="Release"></a>
+  <a href="https://github.com/xyuxu03/XProxy/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/xyuxu03/XProxy/ci.yml?branch=main&amp;style=flat-square" alt="CI"></a>
+  <img src="https://img.shields.io/badge/Rust-1.85%2B-DEA584?style=flat-square&amp;logo=rust&amp;logoColor=white" alt="Rust">
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-2EA44F?style=flat-square" alt="Linux and Windows">
 </p>
 
-<p align="center">
-  <a href="https://github.com/xyuxu03/XProxy/releases/latest"><img src="https://img.shields.io/github/v/release/xyuxu03/XProxy?style=for-the-badge&amp;color=0D1422&amp;labelColor=0D1422" alt="Release"></a>
-  <a href="https://github.com/xyuxu03/XProxy/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/xyuxu03/XProxy/ci.yml?branch=main&amp;style=for-the-badge" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/xyuxu03/XProxy?style=for-the-badge&amp;color=0D1422&amp;labelColor=0D1422" alt="License"></a>
-</p>
+[简体中文](README.md) ｜ [English](README-en.md)
 
-**XProxy organizes distributed nodes into one encrypted proxy tree.** The same Rust binary provides hub and edge roles, letting operators use SOCKS5, port forwarding, file transfer, and one-shot command execution through any online edge, while AI agents drive the same control plane through JSONL.
+## Overview
 
-Every hop is independently encrypted with Noise, and business streams and RPC are multiplexed with yamux. Linux and Windows releases run directly without OpenSSL.
+XProxy is a multi-hop proxy tool written in Rust. A hub is the control node, and edges connect level by level to form a tree. Through the hub's interactive console or JSONL control plane, operators can establish SOCKS5, port forwarding, file transfer, command execution, and SSH tunnels through any online edge.
 
-## Capabilities
+Every hop performs an independent Noise handshake, and business streams and RPC are multiplexed with yamux. Linux releases are static musl binaries; Windows releases are PE images with a static CRT. Neither depends on OpenSSL.
 
-- **Tree-shaped multi-hop**: one hub manages the entire edge tree, with egress selection by number, peer ID, or stable label.
-- **Encrypted per hop**: `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s`, password-derived PSKs, and independent yamux business streams.
-- **Complete tunneling toolkit**: SOCKS5, local / remote forwarding, dynamic bind / dial, SSH pivot, and a Linux port-reuse trigger.
-- **More than forwarding**: bidirectional files, one-shot exec, real exit status, and cross-platform process-tree cleanup.
-- **Adapt to different network paths**: TCP, WS, WSS, outbound HTTP CONNECT / SOCKS5 proxies, and a real HTTP decoy backend.
-- **Designed for people and agents**: interactive TTY, batch scripts, and JSONL share commands and structured events.
+## Features
 
-<div align="center">
-  <img src=".github/assets/xproxy-workflow.png" alt="XProxy two-hop workflow: the hub connects edge 1 and edge 2, then opens SOCKS5 through edge 2" width="100%">
-</div>
+- Tree-shaped multi-hop topology with stable node numbering
+- Multi-hop SOCKS5 proxy
+- Local and remote port forwarding
+- Dynamic `bind` / `dial` node attachment
+- SSH `-W` tunnels
+- File upload and download
+- One-shot command execution with real exit status
+- Independent Noise encryption per hop and yamux multiplexing
+- TCP, WS, and WSS transports
+- Outbound HTTP CONNECT / SOCKS5 proxies
+- Real HTTP decoy backend on WS/WSS listeners
+- Configurable keepalive and reconnect policies
+- Interactive console, batch commands, and JSONL
+- Linux / Windows; Linux supports the port-reuse trigger
 
-## Quick start
+`exec` runs one-shot commands only. It does not provide an interactive remote shell or PTY.
 
-### Install
+## Install
 
-Download the asset for your platform from [Releases](https://github.com/xyuxu03/XProxy/releases/latest). Linux amd64 example:
+Download the bare binary for your platform from [Releases](https://github.com/xyuxu03/XProxy/releases/latest):
+
+| Platform | File |
+|---|---|
+| Linux x86_64 | `xproxy.linux-amd64` |
+| Linux ARM64 | `xproxy.linux-arm64` |
+| Linux ARMv7 | `xproxy.linux-arm` |
+| Windows x86_64 | `xproxy.windows-amd64.exe` |
+
+Linux amd64 installation:
 
 ```bash
 curl -LO https://github.com/xyuxu03/XProxy/releases/download/v3.2.0/xproxy.linux-amd64
@@ -45,122 +56,192 @@ curl -LO https://github.com/xyuxu03/XProxy/releases/download/v3.2.0/SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS
 sudo install -m 0755 xproxy.linux-amd64 /usr/local/bin/xproxy
 xproxy version
-# xproxy 3.2.0
 ```
 
-Release assets cover Linux amd64 / arm64 / armv7 and Windows amd64. On Windows, download `xproxy.windows-amd64.exe` and run it directly.
-
-### Minimal single-hop proxy
-
-Open two terminals on one machine. For separate hosts, replace `127.0.0.1` with the edge address.
-
-```bash
-# Terminal 1: start the edge
-xproxy edge --listen 127.0.0.1:9999 --passwd 'ChangeMe!'
-```
-
-```bash
-# Terminal 2: connect, wait for the edge, and open SOCKS5
-xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
-  --wait 1 --edge 1 --socks 11080 --stay
-```
-
-```bash
-# Reach a target through the edge
-curl --socks5-hostname 127.0.0.1:11080 https://example.com/
-```
-
-The hub and edge on the same link must use the same password. Replace `ChangeMe!` with a strong password for real deployments.
-
-If the edge can only dial out, reverse the dialing direction with `hub --listen` + `edge --connect`. The roles and logical topology stay the same.
-
-## More workflows
-
-<details>
-<summary><strong>Local / remote forwarding, files, and exec</strong></summary>
-
-Select the target edge in the hub control plane:
-
-```text
-topo
-enter 2
-
-# The hub listens on 18080 and reaches 10.0.0.9:80 through edge2
-forward local 10.0.0.9 80 18080
-
-# Edge2 listens on 18081 and reaches 10.0.0.9:80 back through the hub
-forward remote 10.0.0.9 80 18081
-
-file push ./payload.bin /tmp/payload.bin
-file pull /etc/hostname ./hostname
-exec uname -a
-
-tunnel list
-```
-
-Use a numeric IP for `rhost` in `forward local` and `lhost` in `forward remote`. Long-lived tunnels require `--stay` in batch mode.
-
-`exec` is not an interactive remote shell, and XProxy does not provide a PTY. Unix uses `/bin/sh -c`; Windows uses `cmd.exe /S /C`. Process groups or Job Objects clean up the whole child process tree.
-
-</details>
-
-<details>
-<summary><strong>WSS, reverse proxies, and outbound proxies</strong></summary>
-
-```bash
-# WSS listener with a certificate for proxy.example.com
-xproxy hub --listen 0.0.0.0:9999 --passwd 'ChangeMe!' \
-  --transport wss \
-  --tls-cert /path/fullchain.pem --tls-key /path/privkey.pem
-
-# WSS dialer using system trust roots
-xproxy edge --connect proxy.example.com:9999 --passwd 'ChangeMe!' \
-  --transport wss
-```
-
-- `--proxy URL`: connect-only outbound HTTP CONNECT / SOCKS5 proxy.
-- `--decoy-backend http://127.0.0.1:8080`: reverse-proxy ordinary HTTP requests on a WS/WSS listener to a real backend.
-- `--keepalive`, `--retry-min`, `--retry-max`, `--retry-count`: tune keepalive and reconnect behavior; omitted flags preserve the legacy defaults.
-
-See the [WSS deployment guide](docs/deploy-wss.md) for nginx, Caddy, Cloudflare, and certificate configuration.
-
-</details>
-
-<details>
-<summary><strong>Batch scripts and JSONL automation</strong></summary>
-
-```bash
-xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
-  -c 'wait 1 30; topo; enter 1; proxy socks 11080' --stay --json
-```
-
-With `--json`, stdout contains only JSONL and human-readable output goes to stderr. Startup, topology, and tunnel state are reported through events including `hello`, `ready`, `edge.online`, `edge.offline`, `topology`, `tunnel.ready`, and `tunnel.closed`.
-
-See [XProxy for AI agents](docs/agent.md) for request/result formats, error codes, a Python client, and copy-paste examples.
-
-</details>
-
-## Documentation
-
-| Document | Contents |
-|---|---|
-| [Automation and command reference](docs/agent.md) | CLI, control commands, JSONL, exit codes, Python, and complete examples |
-| [Transport](docs/transport.md) | TCP / WS / WSS, outbound proxies, decoy, keepalive, and reconnect |
-| [WSS deployment](docs/deploy-wss.md) | nginx, Caddy, Cloudflare, certificates, and long-lived connections |
-| [Protocol design](docs/design-v3.md) | Frozen v3 protocol, topology, encryption, and module contracts |
-| [Troubleshooting](docs/troubleshooting.md) | Common errors, remedies, and exit codes |
-| [Benchmarks](tests/bench/README.md) | Reproducing single-hop and two-hop benchmarks with real binaries |
-
-<details>
-<summary><strong>Build from source and verify</strong></summary>
-
-Rust 1.85 or newer is required:
+Building from source requires Rust 1.85 or newer:
 
 ```bash
 git clone https://github.com/xyuxu03/XProxy.git
 cd XProxy
 cargo build --release
+```
 
+## Usage
+
+### 1. Connect nodes
+
+Either the hub or an edge can listen or dial out. The hub and edge on the same link must use the same `--passwd`.
+
+Edge listens and the hub dials out:
+
+```bash
+# edge
+xproxy edge --listen 0.0.0.0:9999 --passwd 'ChangeMe!'
+
+# hub
+xproxy hub --connect 192.168.1.10:9999 --passwd 'ChangeMe!'
+```
+
+Hub listens and the edge dials out:
+
+```bash
+# hub
+xproxy hub --listen 0.0.0.0:9999 --passwd 'ChangeMe!'
+
+# edge
+xproxy edge --connect 192.168.1.20:9999 --passwd 'ChangeMe!'
+```
+
+The dialing direction only selects which side initiates TCP; it does not change the hub / edge roles.
+
+### 2. Topology and SOCKS5
+
+In the hub console:
+
+```text
+topo
+enter 1
+proxy socks 11080
+```
+
+`topo` synchronizes the topology and node numbers, and `enter` selects the edge for subsequent commands. Once the local SOCKS5 listener is ready:
+
+```bash
+curl --socks5-hostname 127.0.0.1:11080 https://example.com/
+```
+
+Common control commands:
+
+| Command | Description |
+|---|---|
+| `topo` (alias `topology`) | Synchronize and display the topology |
+| `wait [count] [timeout]` | Wait for the requested number of online edges |
+| `enter <id\|number\|label>` / `leave` | Select an edge / return to the hub |
+| `show` / `label [--clear \| <label>]` | Inspect the current node / manage labels |
+| `bind <port>` / `dial <ip> <port>` | Add a listener / dial a node dynamically |
+| `proxy socks <port>` | Start SOCKS5 |
+| `forward local <rhost> <rport> <lport>` | Hub listens and reaches the target through an edge |
+| `forward remote <lhost> <lport> <rport>` | Edge listens and reaches the target through the hub |
+| `ssh <user@host:port> <dport> key:<path>` | Create an SSH `-W` tunnel |
+| `exec <command...>` | Run a one-shot command |
+| `file push <local> <remote>` | Upload a file |
+| `file pull <remote> <local>` | Download a file |
+| `tunnel list` / `tunnel close <id>` | List / close tunnels |
+| `help` / `exit` | Help / quit |
+
+### 3. Multi-hop proxy
+
+For `hub -> edge1 -> edge2`:
+
+```bash
+# edge1: accepts both the hub and edge2
+xproxy edge --listen 0.0.0.0:9999 --passwd 'ChangeMe!'
+
+# edge2: connects to edge1
+xproxy edge --connect 192.168.1.10:9999 --passwd 'ChangeMe!'
+
+# hub: wait for both nodes, select edge2, and open SOCKS5
+xproxy hub --connect 192.168.1.10:9999 --passwd 'ChangeMe!' \
+  --wait 2 --edge 2 --socks 11080 --stay
+```
+
+`--wait 2` waits for two online edges, including the deeper edge2. Add more edge levels for additional hops.
+
+### 4. Port forwarding
+
+Select the target edge in the hub console, then run:
+
+```text
+# The hub listens on 18080 and reaches 10.0.0.9:80 through an edge
+forward local 10.0.0.9 80 18080
+
+# The edge listens on 18081 and reaches 10.0.0.9:80 back through the hub
+forward remote 10.0.0.9 80 18081
+```
+
+`rhost` in `forward local` and `lhost` in `forward remote` must be numeric IPs. Long-lived tunnels require `--stay` in batch mode.
+
+### 5. Files and commands
+
+```text
+file push ./payload.bin /tmp/payload.bin
+file pull /etc/hostname ./hostname
+exec uname -a
+```
+
+Unix uses `/bin/sh -c`; Windows uses `cmd.exe /S /C`. Exec/SSH children are scoped by a Unix process group or Windows Job Object, and transport teardown terminates the whole process tree.
+
+`file push` completes only after the remote returns a byte count. Both `file push` and `file pull` return `{"bytes":N}`.
+
+## Transports
+
+`--transport` accepts `tcp` (default), `ws`, and `wss`.
+
+WSS listener:
+
+```bash
+xproxy hub --listen 0.0.0.0:9999 --passwd 'ChangeMe!' \
+  --transport wss \
+  --tls-cert /path/fullchain.pem --tls-key /path/privkey.pem
+```
+
+WSS dialer:
+
+```bash
+xproxy edge --connect proxy.example.com:9999 --passwd 'ChangeMe!' \
+  --transport wss
+```
+
+- `--proxy URL`: outbound HTTP CONNECT / SOCKS5 proxy for `--connect` only.
+- `--decoy-backend http://127.0.0.1:8080`: reverse-proxy non-Upgrade HTTP requests on a WS/WSS listener to a real backend.
+- `--keepalive DURATION`: TCP keepalive interval, default 30s; `0s` disables it.
+- `--retry-min` / `--retry-max` / `--retry-count`: reconnect backoff and attempt policy in connect mode.
+- `--tls-ca`, `--tls-fingerprint`, `--tls-server-name`: certificate options for WSS dialers.
+
+See [WSS deployment](docs/deploy-wss.md) for nginx, Caddy, Cloudflare, and certificate configuration, and [transport](docs/transport.md) for the complete flag reference.
+
+## Automation
+
+Batch execution:
+
+```bash
+xproxy hub --connect 192.168.1.10:9999 --passwd 'ChangeMe!' \
+  -c 'wait 1 30; topo; enter 1; proxy socks 11080' --stay --json
+```
+
+With `--json`, stdout contains only JSONL and human-readable output goes to stderr. Startup, topology, and tunnel state are reported through events including `hello`, `ready`, `edge.online`, `edge.offline`, `topology`, `tunnel.ready`, and `tunnel.closed`.
+
+Request and result example:
+
+```json
+{"v":1,"id":"a1","type":"request","cmd":"proxy socks","args":{"listen":"127.0.0.1:11080","edge":1}}
+{"v":1,"id":"a1","type":"result","cmd":"proxy socks","ok":true,"data":{"tunnel_id":"t1","listen":"127.0.0.1:11080","detail":"socks5 127.0.0.1:11080"}}
+```
+
+See [XProxy for AI agents](docs/agent.md) for the full JSONL protocol, error codes, and exit codes.
+
+## Notes
+
+- `topo` is the canonical command; `topology` remains an alias.
+- A dropped link prunes the edge subtree and destroys related sessions; in-flight streams are not migrated.
+- Restarting an edge with the same stable label recovers label-pinned SOCKS / forward-local selection and re-arms forward-remote listeners.
+- `ctl port-reuse` is Linux-only; other platforms exit 2 before any network activity.
+- Use `--tls-skip-verify` only in self-signed lab environments; production should use a CA or certificate fingerprint.
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [Automation and command reference](docs/agent.md) | CLI, control commands, JSONL, exit codes, Python examples |
+| [Transport](docs/transport.md) | TCP / WS / WSS, proxies, decoy, keepalive, reconnect |
+| [WSS deployment](docs/deploy-wss.md) | nginx, Caddy, Cloudflare, certificates, long-lived connections |
+| [Protocol design](docs/design-v3.md) | v3 protocol, topology, encryption, and module contracts |
+| [Troubleshooting](docs/troubleshooting.md) | Common errors and remedies |
+| [Benchmarks](tests/bench/README.md) | Reproducing single-hop and two-hop benchmarks |
+
+## Development
+
+```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
@@ -170,28 +251,30 @@ bash tests/docker/run.sh
 bash tests/docker/check-static.sh
 ```
 
-Static Linux musl release build:
+Static Linux musl build:
 
 ```bash
 cargo zigbuild --release --target x86_64-unknown-linux-musl
 ```
 
-Windows core functionality and a real OpenSSH pivot are covered by `windows-latest` CI. Linux releases are static musl ELF binaries; Windows releases are PE images with a static CRT and still depend on Windows system DLLs.
+Windows build:
 
-</details>
+```bash
+RUSTFLAGS='-C target-feature=+crt-static' \
+  cargo build --release --target x86_64-pc-windows-msvc
+```
 
-## Security and authorization
+Windows core functionality and a real OpenSSH pivot are covered by `windows-latest` CI. Linux releases are static ELF binaries with no dynamic interpreter or `NEEDED` dependencies. Windows releases are PE images with a static CRT and still depend on Windows system DLLs.
+
+## Security
 
 > [!WARNING]
-> XProxy is only for security research, authorized red/blue-team work, and systems where you have **explicit authorization**. Users must comply with applicable laws and the authorized scope of the target systems.
+> XProxy is only for security research, red/blue-team work, and systems where you have **explicit authorization**. Users must comply with applicable laws and the authorized scope of the target systems. The author accepts no liability for unauthorized use.
 
-- Never use the example password in a real deployment.
-- Use `--tls-skip-verify` only in self-signed lab environments.
+- Use a strong password for every link; never use the example password.
 - The current authentication model is a per-link password, without multi-user ACLs.
-- Report security issues privately through GitHub Security Advisories.
+- Report security issues privately through GitHub Security Advisories; do not open a public issue with sensitive details.
 
----
+## License
 
-<p align="center">
-  <sub>XProxy · Built for authorized operations · <a href="LICENSE">MIT License</a></sub>
-</p>
+[MIT](LICENSE)
