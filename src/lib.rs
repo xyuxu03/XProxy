@@ -7,6 +7,7 @@ pub mod core;
 pub mod ctl;
 pub mod edge;
 pub mod hub;
+pub mod platform;
 pub mod transport;
 pub mod wire;
 

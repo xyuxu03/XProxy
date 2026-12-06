@@ -140,7 +140,8 @@ fn spawn_supervised_uplink(
     })
 }
 
-/// Run the edge until SIGINT/SIGTERM; returns the process exit code.
+/// Run the edge until the platform shutdown wait fires; returns the
+/// process exit code (130 interrupt-style / 143 terminate-style).
 pub async fn run(cfg: EdgeConfig) -> i32 {
     if cfg.listen.is_none() && cfg.connect.is_none() {
         eprintln!("[-] either --listen or --connect is required");
@@ -239,28 +240,18 @@ pub async fn run(cfg: EdgeConfig) -> i32 {
         });
     }
 
-    // Wait for signals; edges are unattended.
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm = match signal(SignalKind::terminate()) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("[-] cannot install SIGTERM handler: {e}");
-                return crate::core::exit::IO;
-            }
-        };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => crate::core::exit::SIGINT,
-            _ = sigterm.recv() => crate::core::exit::SIGTERM,
+    // Wait for shutdown; edges are unattended. The platform wait maps the
+    // event onto the contractual exit code (130 interrupt-style, 143
+    // terminate-style) — cleanup happens through the existing drop/cancel
+    // paths the runtime already owns.
+    let mut shutdown = match crate::platform::signal::Shutdown::install() {
+        Ok(shutdown) => shutdown,
+        Err(e) => {
+            eprintln!("[-] cannot install shutdown handlers: {e}");
+            return crate::core::exit::IO;
         }
-    }
-    #[cfg(not(unix))]
-    {
-        loop {
-            tokio::time::sleep(Duration::from_secs(3600)).await;
-        }
-    }
+    };
+    shutdown.code().await
 }
 
 fn init_tracing() {

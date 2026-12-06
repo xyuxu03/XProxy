@@ -19,6 +19,48 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
+  windows-core:
+    name: windows core (fmt + clippy + test)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      # Static-CRT hygiene for the msvc artifacts. The target is passed
+      # explicitly to clippy/test so RUSTFLAGS applies to the target
+      # builds only — host tools (build scripts, proc-macros) keep the
+      # dynamic default, as the msvc crt-static guidance requires.
+      RUSTFLAGS: -C target-feature=+crt-static
+    defaults:
+      run:
+        # POSIX shell on Windows: the mirror configuration below uses a
+        # heredoc. The runner image ships Git bash.
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Configure crates.io mirror
+        run: |
+          mkdir -p ~/.cargo
+          cat > ~/.cargo/config.toml <<'EOF'
+          [source.crates-io]
+          replace-with = "rsproxy-sparse"
+
+          [source.rsproxy-sparse]
+          registry = "sparse+https://rsproxy.cn/index/"
+
+          [net]
+          git-fetch-with-cli = true
+          EOF
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        run: cargo clippy --target x86_64-pc-windows-msvc --all-targets --all-features -- -D warnings
+      - name: cargo test
+        run: cargo test --all-features --target x86_64-pc-windows-msvc
+
   lint:
     name: fmt + clippy
     runs-on: ubuntu-latest

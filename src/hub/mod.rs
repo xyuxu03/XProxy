@@ -156,7 +156,8 @@ pub async fn run_control(cfg: HubConfig, options: ControlOptions) -> i32 {
     crate::control::run(options, HubBackend::new(runtime)).await
 }
 
-/// Run the hub until SIGINT/SIGTERM; returns the process exit code.
+/// Run the hub until the platform shutdown wait fires; returns the process
+/// exit code (130 interrupt-style / 143 terminate-style).
 pub async fn run(cfg: HubConfig) -> i32 {
     run_guarded(run_control(cfg, ControlOptions::default())).await
 }
@@ -255,28 +256,19 @@ async fn start_runtime(cfg: HubConfig) -> Result<Arc<HubRuntime>, i32> {
     Ok(runtime)
 }
 
-/// Race a runtime future against SIGINT/SIGTERM and map the exit codes.
+/// Race a runtime future against the platform shutdown wait and map the
+/// exit codes (130 interrupt-style / 143 terminate-style, design-v3 §5).
+///
+/// If the shutdown listeners cannot be installed the runtime runs
+/// unguarded, exactly as before.
 async fn run_guarded<F: Future<Output = i32>>(future: F) -> i32 {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigint = match signal(SignalKind::interrupt()) {
-            Ok(signal) => signal,
-            Err(_) => return future.await,
-        };
-        let mut sigterm = match signal(SignalKind::terminate()) {
-            Ok(signal) => signal,
-            Err(_) => return future.await,
-        };
-        tokio::select! {
-            code = future => code,
-            _ = sigint.recv() => crate::core::exit::SIGINT,
-            _ = sigterm.recv() => crate::core::exit::SIGTERM,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        future.await
+    let mut shutdown = match crate::platform::signal::Shutdown::install() {
+        Ok(shutdown) => shutdown,
+        Err(_) => return future.await,
+    };
+    tokio::select! {
+        code = future => code,
+        code = shutdown.code() => code,
     }
 }
 

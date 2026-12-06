@@ -8,11 +8,14 @@
 //!   connection opens a `dial_back` toward the hub, which dials `lhost:lport`
 //!   and only pumps after its OpenAck (§4.4); re-binding the same port on
 //!   re-arm (hub tunnel recovery) replaces the previous listener;
-//! * `Open{exec}` — spawn `/bin/sh -c <cmd> 2>&1` and pipe stdio through the
+//! * `Open{exec}` — spawn the platform shell (`/bin/sh -c` on Unix,
+//!   `cmd.exe /C` on Windows, see [`crate::platform::process`]) and pipe
+//!   stdio through the
 //!   data stream; output is **framed** (typed DATA chunks + one terminal
 //!   STATUS frame with the real exit status, then FIN — see
 //!   [`crate::wire::execframe`], never a magic suffix); `exec` is killable
-//!   via `Close{stream_id}`;
+//!   via `Close{stream_id}` and a kill tears down the child's whole
+//!   process tree (process group / Job Object);
 //! * `Open{file_push}` / `Open{file_pull}` — remote file receive/send with
 //!   the v2-style existence checks (`remote file already exists` /
 //!   `remote file not exists`);
@@ -198,21 +201,19 @@ impl NodeOps for EdgeNodeOps {
                 if let Err(e) = table.insert(rec).await {
                     return ack_err(ctx.req, format!("session table: {e}"));
                 }
-                let mut child = match tokio::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(format!("{} 2>&1", open.target))
+                let mut command = crate::platform::process::shell_command(&open.target);
+                command
                     .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .spawn()
-                {
+                    .stdout(std::process::Stdio::piped());
+                let mut child = match crate::platform::process::Child::spawn(command) {
                     Ok(c) => c,
                     Err(e) => {
                         table.cancel(ctx.req, "spawn failed").await.ok();
                         return ack_err(ctx.req, format!("spawn failed: {e}"));
                     }
                 };
-                let stdout = child.stdout.take();
-                let stdin = child.stdin.take();
+                let stdout = child.take_stdout();
+                let stdin = child.take_stdin();
                 match ctx.open_data().await {
                     Ok(stream) => {
                         table.activate(ctx.req).await.ok();
@@ -225,7 +226,12 @@ impl NodeOps for EdgeNodeOps {
                     }
                     Err(e) => {
                         table.cancel(ctx.req, "stream open failed").await.ok();
-                        let _ = child.kill().await;
+                        child
+                            .kill_and_reap(
+                                crate::platform::process::REAP_BOUND,
+                                "exec data stream failed",
+                            )
+                            .await;
                         ack_err(ctx.req, format!("cannot open data stream: {e}"))
                     }
                 }
@@ -458,7 +464,7 @@ async fn remote_listen_conn(
 /// closed its write half) must not pin the session, so it runs on its own
 /// task and is aborted once the command exits and the FIN has been sent.
 async fn exec_pump(
-    mut child: tokio::process::Child,
+    mut child: crate::platform::process::Child,
     stdin: Option<tokio::process::ChildStdin>,
     stdout: Option<tokio::process::ChildStdout>,
     stream: yamux::Stream,
@@ -479,8 +485,15 @@ async fn exec_pump(
     });
     tokio::select! {
         _ = guard.cancelled() => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            // Tree kill (process group / Job Object) with a bounded reap:
+            // the shell and everything it spawned must die, never just the
+            // shell.
+            child
+                .kill_and_reap(
+                    crate::platform::process::REAP_BOUND,
+                    "exec cancelled",
+                )
+                .await;
             to_child.abort();
             table.cancel(sid, "exec cancelled").await.ok();
         }
@@ -896,7 +909,10 @@ mod push_tests {
         let (sender, mut inc_rx) = edge_with_sink().await;
         let sid = SessId(5150);
         let marker = format!("edge-exec-marker-{}", std::process::id());
+        #[cfg(unix)]
         let command = format!("echo {marker}; exit 42");
+        #[cfg(windows)]
+        let command = format!("echo {marker}& exit 42");
 
         sender
             .send_env(Envelope {
@@ -946,9 +962,13 @@ mod push_tests {
             .await
             .expect("output frame arrives")
             .expect("output frame read");
+        #[cfg(unix)]
+        let expected_data = format!("{marker}\n");
+        #[cfg(windows)]
+        let expected_data = format!("{marker}\r\n");
         assert_eq!(
             frame,
-            ExecFrame::Data(format!("{marker}\n").into_bytes()),
+            ExecFrame::Data(expected_data.into_bytes()),
             "the child's output rides a typed DATA frame"
         );
 

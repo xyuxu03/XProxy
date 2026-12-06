@@ -410,28 +410,19 @@ async fn run_edge(args: EdgeArgs) -> i32 {
     run_guarded(xproxy::edge::run(config)).await
 }
 
-/// Race a runtime future against SIGINT/SIGTERM and map the exit codes.
+/// Race a runtime future against the platform shutdown wait and map the
+/// exit codes (130 interrupt-style / 143 terminate-style, design-v3 §5).
+///
+/// If the shutdown listeners cannot be installed the runtime runs
+/// unguarded, exactly as before.
 async fn run_guarded<F: Future<Output = i32>>(future: F) -> i32 {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigint = match signal(SignalKind::interrupt()) {
-            Ok(signal) => signal,
-            Err(_) => return future.await,
-        };
-        let mut sigterm = match signal(SignalKind::terminate()) {
-            Ok(signal) => signal,
-            Err(_) => return future.await,
-        };
-        tokio::select! {
-            code = future => code,
-            _ = sigint.recv() => xproxy::control::EXIT_SIGINT,
-            _ = sigterm.recv() => xproxy::control::EXIT_SIGTERM,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        future.await
+    let mut shutdown = match xproxy::platform::signal::Shutdown::install() {
+        Ok(shutdown) => shutdown,
+        Err(_) => return future.await,
+    };
+    tokio::select! {
+        code = future => code,
+        code = shutdown.code() => code,
     }
 }
 

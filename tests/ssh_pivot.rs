@@ -1,4 +1,9 @@
 //! Real SSH pivot E2E: hub -> ssh -W -> edge listener -> SOCKS target.
+//!
+//! Unix-only: the harness drives a real `/usr/sbin/sshd` and POSIX
+//! permissions. A Windows OpenSSH smoke counterpart will live elsewhere.
+
+#![cfg(unix)]
 
 mod common;
 

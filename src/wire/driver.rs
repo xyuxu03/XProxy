@@ -1554,9 +1554,14 @@ mod tests {
         // The executor plays its role over its own control channel: it
         // accepts the happy-path Open (ack + tagged stream + payload) and
         // refuses the second one. This exercises the production envelope
-        // path end-to-end including the req-id translation.
+        // path end-to-end including the req-id translation. The happy-path
+        // ack is explicitly gated: the relay flips `established` the
+        // instant the OpenAck lands, so the test snapshots the binding
+        // (both keys registered, established == false) BEFORE the ack is
+        // allowed out — no scheduling race left to lose.
         let happy_target = "relay-happy.example:9";
         let refuse_target = "relay-refuse.example:1";
+        let (ack_permit_tx, mut ack_permit_rx) = tokio::sync::mpsc::channel::<()>(1);
         let executor_service = tokio::spawn(async move {
             while let Some(inc) = ex_inc_rx.recv().await {
                 let ControlMsg::Open(open) = inc.env.msg else {
@@ -1564,6 +1569,12 @@ mod tests {
                 };
                 match open.target.as_str() {
                     t if t == happy_target => {
+                        // Hold the Openack until the test has observed the
+                        // pre-establishment binding state.
+                        ack_permit_rx
+                            .recv()
+                            .await
+                            .expect("test releases the happy-path ack");
                         executor
                             .send_env(Envelope {
                                 dst: Dest::Near,
@@ -1651,8 +1662,17 @@ mod tests {
             }
         };
         assert_eq!(binding.out_peer, exec_peer);
-        assert!(!binding.established);
+        assert!(
+            !binding.established,
+            "deterministic pre-ack: the gated executor cannot have answered yet"
+        );
         let relayed_req = binding.out_req;
+        // Release the gated ack: established flips only now, after the
+        // pre-establishment snapshot above was taken.
+        ack_permit_tx
+            .send(())
+            .await
+            .expect("permit channel stays alive for the ack release");
 
         // The stream injected on the origin side carries the payload; keep
         // the write half and FIN it so the relay pump observes a full

@@ -1,0 +1,13 @@
+# Windows checkouts must keep LF line endings: rustfmt (and the CI
+# `cargo fmt --check` gate) compares byte-exact, and a CRLF checkout on
+# Windows would make every file fail. Keep the rules narrow — source and
+# configuration text only; anything unlisted falls back to git's own
+# auto-detection.
+*.rs text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.sh text eol=lf
+Dockerfile text eol=lf

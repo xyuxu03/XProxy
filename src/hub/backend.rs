@@ -484,13 +484,20 @@ mod tests {
     #[tokio::test]
     async fn exec_returns_real_output_without_fake_interactive_note() {
         let (_runtime, backend) = runtime_and_backend().await;
-        let output = tokio::time::timeout(
-            Duration::from_secs(10),
-            backend.exec("printf hub-exec-output"),
-        )
-        .await
-        .expect("exec timed out")
-        .expect("exec failed");
+        #[cfg(unix)]
+        let snippet = "printf hub-exec-output";
+        #[cfg(windows)]
+        // Prints without a trailing newline (the `set /p` prompt trick);
+        // the quoted prompt keeps the shell-appended `2>&1` out of the
+        // printed text. The explicit `& exit 0` defines the SUCCESS
+        // status of the probe command — `set /p` ends with errorlevel 1
+        // on the `<nul` EOF, which would otherwise fake a failed exec —
+        // it does not mask anything: output and exit code stay asserted.
+        let snippet = "<nul set /p \"xp=hub-exec-output\" & exit 0";
+        let output = tokio::time::timeout(Duration::from_secs(10), backend.exec(snippet))
+            .await
+            .expect("exec timed out")
+            .expect("exec failed");
         assert_eq!(output["output"], "hub-exec-output");
         assert_eq!(
             output["exit_code"], 0,
@@ -511,13 +518,16 @@ mod tests {
     #[tokio::test]
     async fn exec_exposes_a_nonzero_exit_code_as_a_completed_operation() {
         let (_runtime, backend) = runtime_and_backend().await;
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(10),
-            backend.exec("printf hub-exec-nonzero; exit 42"),
-        )
-        .await
-        .expect("exec timed out")
-        .expect("a nonzero exit is a completed operation, not an error");
+        #[cfg(unix)]
+        let snippet = "printf hub-exec-nonzero; exit 42";
+        #[cfg(windows)]
+        // `& exit 42` stays outside the prompt quotes: the last command's
+        // exit code is the session status.
+        let snippet = "<nul set /p \"xp=hub-exec-nonzero\" & exit 42";
+        let outcome = tokio::time::timeout(Duration::from_secs(10), backend.exec(snippet))
+            .await
+            .expect("exec timed out")
+            .expect("a nonzero exit is a completed operation, not an error");
         assert_eq!(outcome["output"], "hub-exec-nonzero");
         assert_eq!(outcome["exit_code"], 42, "the real exit status is explicit");
         assert_eq!(outcome["status"], "exit");

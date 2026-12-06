@@ -56,30 +56,16 @@ pub async fn run_tty<B: Backend, R: AsyncBufRead + Unpin, W: Write>(
     0
 }
 
-/// Block until SIGINT or SIGTERM. Used by `--stay` after a batch finishes.
+/// Block until the platform shutdown wait fires (`--stay` after a batch).
 ///
-/// Returns the contract exit code for the signal (`130` / `143`).
+/// Returns the contract exit code for the event (130 interrupt-style /
+/// 143 terminate-style on Windows console-close/logoff/shutdown as
+/// well); a platform that cannot install the wait at all keeps the
+/// historical "clean exit 0" fallback instead of blocking forever.
 pub async fn wait_for_shutdown() -> i32 {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigint = match signal(SignalKind::interrupt()) {
-            Ok(signal) => signal,
-            Err(_) => return 0,
-        };
-        let mut sigterm = match signal(SignalKind::terminate()) {
-            Ok(signal) => signal,
-            Err(_) => return 0,
-        };
-        tokio::select! {
-            _ = sigint.recv() => crate::control::EXIT_SIGINT,
-            _ = sigterm.recv() => crate::control::EXIT_SIGTERM,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-        0
+    match crate::platform::signal::Shutdown::install() {
+        Ok(mut shutdown) => shutdown.code().await,
+        Err(_) => 0,
     }
 }
 
