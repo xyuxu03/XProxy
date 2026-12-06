@@ -742,11 +742,16 @@ async fn backend_status_500_is_passed_through_verbatim() {
 #[tokio::test]
 async fn refused_backend_answers_502() {
     let port = refused_port().await;
+    // fast (not hurry) connect budget: a Windows dial to a freshly
+    // released port can refuse slower than the 500ms hurry budget, and a
+    // slow refusal must still be classified as a *refusal* (502), never
+    // as a connect timeout (504). The wider window only tolerates the
+    // platform dial latency — the assertion stays exactly 502.
     let response = proxy_once(
         "GET / HTTP/1.1\r\nHost: probe.test\r\n\r\n",
         b"",
         port,
-        hurry_timeouts(),
+        fast_timeouts(),
     )
     .await;
     let text = String::from_utf8_lossy(&response).to_string();
