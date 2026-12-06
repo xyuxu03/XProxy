@@ -138,3 +138,20 @@ clap、serde + ciborium（线上）、serde_json（控制面）、tracing、byte
 - WSS 自签链路可用，Docker 多跳 E2E 通过。
 - 断线重连后隧道恢复，无内存/FD 泄漏。
 - 与 `legacy/go` 同机吞吐对比无显著回退。
+
+## 10. v3.x additive CLI/transport knobs（主代理已批准）
+
+本节仅记录向后兼容的传输增量；不修改 §3–§9 的冻结协议、公共 API、控制面
+JSONL 或退出码，默认行为保持不变。
+
+- `--proxy URL`：hub/edge 的出站拨号代理，仅用于 `--connect`。支持
+  `http://`、`https://`（HTTP CONNECT）和 `socks5://`、`socks5h://`
+  （SOCKS5），可带 userinfo。URL 只接受 scheme + 可选 userinfo + host +
+  port；path/query/fragment、bare IPv6、非法 host/port 在联网前以退出码 `2`
+  拒绝，日志/错误中的凭证脱敏。未设置时 `LinkConfig.proxy = None`，行为不变。
+- `--decoy-backend URL`：WS/WSS 监听端对非 Upgrade HTTP 请求的真实后端，
+  仅接受 `http://host[:port]`（无 path/query/fragment/userinfo）。未设置时
+  继续使用原有静态诱饵页；该 flag 不改变 WebSocket、Noise 或控制面协议。
+
+部署与运维说明见 [`deploy-wss.md`](deploy-wss.md) 和
+[`transport.md`](transport.md)。

@@ -120,8 +120,10 @@ The control plane reaches the runtime through `xproxy::control::Backend`.
 ## CLI contract
 
 ```text
-xproxy hub  [--listen host:port | --connect host:port] --passwd string [control flags]
-xproxy edge (--listen host:port | --connect host:port) --passwd string
+xproxy hub  [--listen host:port | --connect host:port] --passwd string \
+  [--proxy URL] [--decoy-backend URL] [control flags]
+xproxy edge (--listen host:port | --connect host:port) --passwd string \
+  [--proxy URL] [--decoy-backend URL]
 xproxy ctl port-reuse start|stop --rhost host --rport port [--lport port] [--json]
 xproxy version
 ```
@@ -132,8 +134,21 @@ xproxy version
   passwords are preserved byte-for-byte.
 - Hub control flags: `-c/--command`, `--script`, `--json`, `--stay`,
   `--no-banner`, `--wait`, `--wait-timeout`, `--edge`, `--socks`,
-  `--forward-local`, `--forward-remote`, `--transport`, and `--tls-*`.
+  `--forward-local`, `--forward-remote`, `--transport`, `--proxy`,
+  `--decoy-backend`, and `--tls-*`.
 - `--listen`/`--connect` are mutually exclusive; so are `-c`/`--script`.
+- `--proxy URL` is connect-only: it configures an outbound HTTP CONNECT
+  (`http://`, `https://`) or SOCKS5 (`socks5://`, `socks5h://`) proxy for
+  `--connect` dials, with optional `user:pass@` userinfo. Listener-only or
+  connect-less use is exit 2. The URL accepts no path/query/fragment; bare IPv6
+  must be bracketed; malformed hosts/ports are rejected before network work, and
+  credentials are redacted from logs/errors/`Debug`.
+- `--decoy-backend URL` is listener-only and requires `--transport ws` or
+  `wss`: non-Upgrade HTTP requests are reverse-proxied to a plain
+  `http://host[:port]` backend (no userinfo/path/query/fragment; IPv6
+  bracketed). Without it the default static decoy page is unchanged. The
+  backend sees normal HTTP method/path/query/body, with a 1 MiB body cap,
+  16 KiB heads, hop-by-hop filtering, and bounded 502/504/413/417 responses.
 - `--socks`, `--forward-local` and `--forward-remote` require `--edge` (the
   selected online edge; hub and edge are roles, the number is a topology
   selection).
@@ -149,6 +164,8 @@ WSS uses rustls/ring:
 
 | Flag | Notes |
 |---|---|
+| `--proxy URL` | Outbound HTTP CONNECT / SOCKS5 proxy for `--connect` dials; connect-only. |
+| `--decoy-backend URL` | Listener-only real HTTP backend for non-Upgrade WS/WSS requests; requires `--listen` + `ws`/`wss`. |
 | `--tls-cert PEM` / `--tls-key PEM` | WSS listener certificate chain and private key; both required together. |
 | `--tls-ca PEM` | Extra CA bundle(s) for WSS dials; repeatable. |
 | `--tls-fingerprint SHA-256` | Pin the WSS server leaf certificate by 64-hex SHA-256 fingerprint. |
@@ -157,7 +174,11 @@ WSS uses rustls/ring:
 
 TLS flags require `--transport wss`. Listener flags are cert/key; dial flags are
 CA, fingerprint, SNI, or skip-verify. Client-certificate mTLS is not exposed on
-the CLI.
+the CLI. `--decoy-backend` keeps the default static page when omitted; its
+backend is plain HTTP only. Current fixed runtime defaults are TCP keepalive
+30s, wire liveness ping 30s, and reconnect backoff 500ms initial / 2x / no
+jitter / unlimited (hub max 10s, edge max 5s); no keepalive/reconnect CLI flags
+exist yet. Deployment examples: [docs/deploy-wss.md](docs/deploy-wss.md).
 
 ## Control grammar and JSONL
 

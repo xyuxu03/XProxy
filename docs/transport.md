@@ -1,282 +1,154 @@
-# XProxy 传输层设计（TCP / WebSocket / WSS）
+# XProxy 传输层（Rust 实现）
 
-> 目标：吸收 chisel 的 HTTP 流量伪装能力，同时保留 XProxy 的多跳树形拓扑、v3 全帧加密和“简单脚本工具”的定位。
-> 结论：不改协议、不改拓扑、不加常驻服务；只在 `netio` 下增加一层可插拔传输。
+本文描述当前 Rust 二进制的传输行为。协议与加密的冻结契约见
+[design-v3.md](design-v3.md)；WSS 的前置反代部署见
+[deploy-wss.md](deploy-wss.md)。
 
-## 1. 目标与非目标
-
-### 目标
-
-- `-transport tcp`：保持现有裸 TCP 行为，完全向后兼容。
-- `-transport ws`：把每条节点连接（控制连接 + 数据连接）包装成 WebSocket，流量看起来是标准 HTTP/1.1 `Upgrade: websocket`。
-- `-transport ws -tls`：`wss://`，支持证书、CA、mTLS、SNI、SHA-256 指纹固定。
-- `-http-backend <url>`：非 WebSocket 请求反向代理到诱饵站点；未配置时返回 `/health`、`/version` 或 404。
-- `-proxy <url>`：客户端支持 HTTP CONNECT 和 SOCKS5 上游代理。
-- `-ws-keepalive <duration>`：WebSocket ping/pong 保活，检测死连接。
-- 多跳：每一跳独立建立 WS/WSS 连接，v3 帧和路由逻辑不变。
-- 所有平台（linux amd64/386、macos、windows、arm/mips IoT）都能编译；WS 在 IoT 上同样可用（仅端口复用不可用）。
-
-### 非目标
-
-- 不做 HTTP/2  multiplexing、domain fronting、CDN 专用协议。
-- 不把 XProxy 的协议改成 chisel/SSH 兼容。
-- 不引入 daemon、Unix socket、HTTP 控制 API。
-- 不做 UDP over WebSocket（UDP 是独立特性）。
-- 不隐藏“这是 WebSocket”这一事实；能过“只允许 HTTP/HTTPS 出网”的代理，但过不了会检查 `Upgrade` 头或做深度包检测的设备。
-
-## 2. 为什么是 WebSocket，而不是“普通 HTTP 请求”
-
-chisel 的“HTTP 伪装”本质是：
-
-1. 客户端发标准 HTTP/1.1 请求，带 `Upgrade: websocket` 和 `Sec-WebSocket-Protocol`；
-2. 服务端返回 `101 Switching Protocols`；
-3. 之后在同一个 TCP 连接上跑二进制帧；
-4. 可选 TLS，变成 `wss://`；
-5. 非 WebSocket 请求交给 `--backend` 反向代理，返回正常网站。
-
-它并不是把每个 XProxy 帧塞进独立的 HTTP 请求。这样做的好处是：
-
-- 能过大多数只放行 80/443 的出口代理；
-- 有标准的 `Origin`、`Host`、`User-Agent`、`Cookie` 等头部可定制；
-- 浏览器和普通 HTTP 客户端不会觉得异常。
-
-XProxy 采用同样的模型，但保留自己的 v3 AEAD 帧，因此比 chisel 多一层应用层加密（chisel 的 SSH 层也加密，但 XProxy 的每连接密钥 + 全帧认证更简单直接）。
-
-## 3. 架构
+## 1. 总体结构
 
 ```text
-┌──────────────────────────────────────────────────────────┐
-│ admin / agent CLI                                         │
-│  -transport tcp|ws   -tls   -ws-path   -http-backend ... │
-└──────────────────────────┬───────────────────────────────┘
-                           │ netio.RegisterTransportFlags()
-                           │ netio.ApplyTransportFlags()
-┌──────────────────────────▼───────────────────────────────┐
-│ netio.TransportConfig (global, 只读)                      │
-│  Mode / WSPath / Subprotocol / Headers / TLS / Proxy ...  │
-└──────────────────────────┬───────────────────────────────┘
-                           │
-        ┌──────────────────┴──────────────────┐
-        │                                     │
-┌───────▼────────┐                   ┌────────▼─────────┐
-│ netio.InitNode │                   │ netio.InitTCP    │
-│ 控制连接        │                   │ 数据连接          │
-└───────┬────────┘                   └────────┬─────────┘
-        │                                     │
-        └──────────────┬──────────────────────┘
-                       │ Dial / Listen
-        ┌──────────────▼──────────────────────┐
-        │ netio transport                    │
-        │  tcp: net.Dial / net.Listen        │
-        │  ws : gorilla/websocket + wsConn   │
-        │  wss: ws + crypto/tls              │
-        └──────────────┬──────────────────────┘
-                       │ net.Conn
-        ┌──────────────▼──────────────────────┐
-        │ node.ServerInitConnection /         │
-        │ ClentInitConnection                 │
-        │  v3 FrameLen | Nonce | AEAD         │
-        └─────────────────────────────────────┘
+TCP -> [TLS/WSS] -> Noise 帧 -> yamux -> streams
 ```
 
-关键点：**传输层只提供 `net.Conn` 和 `net.Listener`**，上层 `node`、`protocol`、`crypto` 一行不用改（除了 WS 模式下跳过端口复用探针）。
+- `--transport tcp`（默认）：裸 TCP，Noise 帧使用 `u16` 长度前缀。
+- `--transport ws`：明文 WebSocket；一个 binary message 承载一个 Noise message。
+- `--transport wss`：WebSocket over TLS；TLS 使用 rustls/ring，ALPN 默认
+  `http/1.1`。
+- 每一跳独立建立连接并独立进行 Noise 握手；WS/WSS 只替换底层字节流，
+  不改变 yamux 会话、拓扑或控制面协议。
+- 当前实现使用 HTTP/1.1 Upgrade 建立 WebSocket；不支持 HTTP/2
+  multiplexing，也不要求自定义 `Sec-WebSocket-Protocol`。
 
-## 4. 传输 API
+## 2. 地址与监听
 
-```go
-package netio
+| 模式 | `--connect` 地址 | `--listen` 地址 |
+|---|---|---|
+| `tcp` | `host:port` | `host:port` |
+| `ws` | `ws://host[:port][/path]` 或 `host:port` | `host:port` |
+| `wss` | `wss://host[:port][/path]` 或 `host:port` | `host:port` |
 
-type TransportConfig struct {
-    Mode          string        // "tcp" | "ws" | "wss"
-    WSPath        string        // 默认 "/ws"
-    WSSubprotocol string        // 默认 "xproxy-v1"，空字符串表示不校验
-    WSHeaders     http.Header   // 额外请求头
-    WSHost        string        // 自定义 Host 头
-    WSKeepAlive   time.Duration // 默认 25s，0 表示关闭
-    WSReadLimit   int64         // 默认 1 MiB
-    TLSCert       string
-    TLSKey        string
-    TLSCA         string
-    TLSSNI        string
-    TLSSkipVerify bool
-    TLSFingerprint string       // "sha256:<hex>" / "<hex>" / base64
-    HTTPBackend   string        // 诱饵反向代理
-    Proxy         string        // http:// / https:// / socks5://
-}
+- `--listen` 始终是裸 `host:port`；URL scheme 由 `--transport` 决定。
+- WS/WSS 的 `--connect` 完整 URL 中 path 会保留；裸 `host:port` 使用默认
+  path `/`。
+- 监听端按 HTTP method、`Upgrade: websocket`、`Connection: upgrade` 和
+  `Sec-WebSocket-Key` 分类，不强制校验 path；前置反代应把期望的 path 原样
+  转发到监听端。
+- WSS 监听端需要证书/私钥；WSS 拨号端可使用系统根、`--tls-ca`、
+  `--tls-fingerprint`、`--tls-server-name` 或仅实验环境的
+  `--tls-skip-verify`。CLI 不暴露客户端证书 mTLS 参数。
 
-func RegisterTransportFlags(fs *flag.FlagSet) // 注册到 hub/edge 子命令的 FlagSet
-func ApplyTransportFlags() error              // flag.Parse() 后调用，构建全局配置
-func ConfigureTransport(cfg TransportConfig)  // 测试/嵌入用
-func IsWebSocket() bool
+## 3. 传输 flags
 
-func DialNode(ctx context.Context, address string) (net.Conn, error)
-func ListenNode(ctx context.Context, address string) (net.Listener, error)
-```
+两个角色（`hub` 与 `edge`）使用同一组传输参数：
 
-`InitNode` / `InitTCP` 内部改为调用 `DialNode` / `ListenNode`；TCP 模式走原来的 `net.DialTCP` / `reuseport.Listen`，行为不变。
+| Flag | 作用 |
+|---|---|
+| `--transport tcp\|ws\|wss` | 选择底层传输，默认 `tcp`。 |
+| `--proxy URL` | 仅用于 `--connect` 拨号的上游 HTTP CONNECT / SOCKS5 代理。 |
+| `--decoy-backend URL` | WS/WSS 监听端对非 Upgrade 请求使用的真实 HTTP 后端。 |
+| `--tls-cert` / `--tls-key` | WSS 监听端证书链与私钥，必须成对提供。 |
+| `--tls-ca` | WSS 拨号端额外信任的 CA bundle，可重复。 |
+| `--tls-fingerprint` | WSS 拨号端固定服务端叶证书 SHA-256 指纹。 |
+| `--tls-server-name` | WSS 拨号端覆盖 SNI/证书名。 |
+| `--tls-skip-verify` | 仅自签实验环境跳过证书校验；与 `--tls-fingerprint` 互斥。 |
 
-## 5. 线格式
+### 3.1 `--proxy`
 
-WS 模式下，HTTP 升级完成后：
-
-- 每个 `net.Conn.Write` 对应一个 WebSocket **BinaryMessage**；
-- v3 帧 `FrameLen(4) | Nonce(12) | AEAD(...)` 原样放在消息里；
-- 读侧把多个消息拼成字节流，允许一个 v3 帧跨多个 WS 消息（`wsConn.Read` 负责缓冲）；
-- 不使用 TextMessage，不压缩（避免 CRIME 和额外指纹）；
-- `Sec-WebSocket-Protocol: xproxy-v1` 用于区分普通 WebSocket 流量；服务端可选校验。
-
-握手顺序：
-
-```text
-TCP 模式: PROTOCOL_FEATURE -> Hello -> C0/C0R
-WS  模式: HTTP Upgrade -> Hello -> C0/C0R
-```
-
-WS 模式跳过 `PROTOCOL_FEATURE`，因为该探针只用于端口复用，而端口复用与 WS 互斥。
-
-## 6. 命令行
-
-admin 和 agent 共用：
-
-```text
--transport tcp|ws|wss       传输方式（默认 tcp）
--ws-path /ws                WebSocket 路径（客户端使用；服务端接受任意路径）
--ws-subprotocol xproxy-v1   Sec-WebSocket-Protocol（空字符串表示不校验）
--ws-host example.com        自定义 Host 头
--ws-header "Name: Value"    额外请求头，可重复
--ws-keepalive 25s           ping 间隔，0 关闭
--ws-read-limit 1048576      单个 WS 消息上限
--tls                        启用 TLS（ws -> wss）
--tls-cert server.crt        服务端证书
--tls-key server.key         服务端私钥
--tls-ca ca.crt              客户端验证 CA；服务端启用 mTLS
--tls-sni example.com        TLS SNI
--tls-skip-verify            客户端跳过证书校验（仅测试/自签）
--tls-fingerprint sha256:... 客户端固定服务端证书指纹（强于 skip-verify）
--http-backend http://...    非 WS 请求的诱饵反向代理
--proxy socks5://...         客户端上游代理（http/https/socks5）
--reconnect                  断线自动重连（默认开启）
--retry-min / -retry-max     重连退避下限/上限（默认 1s / 5m）
--retry-count               失败后的最大重试次数（-1 无限）
-```
-
-示例：
+`--proxy` 是 XProxy **自己发起出站连接**时使用的代理，不是前置反向代理：
 
 ```bash
-# 服务端（edge 监听）
-./xproxy edge --listen 0.0.0.0:443 --passwd test123 \
-  --transport ws --tls --tls-cert server.crt --tls-key server.key \
-  --http-backend http://127.0.0.1:8080
-
-# 客户端（hub 连接）
-./xproxy hub --connect 10.0.0.5:443 --passwd test123 \
-  --transport ws --tls --tls-ca ca.crt --ws-host example.com \
-  --proxy socks5://127.0.0.1:1080
+xproxy hub --connect 10.0.0.5:9999 --passwd 'ChangeMe!' \
+  --proxy http://user:pass@proxy.example:3128
 ```
 
-## 7. 安全设计
+- 只允许配合 `--connect`；`--listen`-only 或没有 `--connect` 时传参是用法错误
+  （退出码 `2`）。
+- 支持 `http://`、`https://`、`socks5://`、`socks5h://`，可带
+  `user:pass@` userinfo。
+- URL 只接受 scheme + 可选 userinfo + host + port：
+  - 不允许 path、query、fragment；
+  - bracket 内必须是合法 IPv6；bare IPv6 必须加 bracket；
+  - host 不接受空白、控制字符和反斜杠；
+  - 非法 URL/端口在打开监听或拨号前以退出码 `2` 拒绝。
+- 错误与 `Debug` 输出中的 userinfo 会被脱敏。
+- 代理隧道建立完成后，TCP/WS/WSS 都复用同一底层拨号路径；默认
+  `--proxy` 不存在时行为不变。
+- `https://` 代理的 TLS 只保护到代理本身；目标侧 Noise 仍然独立。
 
-| 能力 | 实现 |
-|---|---|
-| 传输加密 | TLS 1.3（`wss`），证书/CA/SNI 可配 |
-| 双向认证 | 服务端 `-tls-ca` + 客户端 `-tls-cert/key` |
-| 证书固定 | `-tls-fingerprint`，SHA-256，常量时间比较 |
-| 应用层加密 | 保留 v3 AEAD（X25519 + PSK + HKDF + ChaCha20-Poly1305） |
-| 认证 | 继续使用 `-passwd` 派生 PSK；不引入明文口令 |
-| 读放大防护 | `SetReadLimit` 默认 1 MiB |
-| 慢速攻击 | `ReadHeaderTimeout` 10s；握手 10s deadline |
-| Origin | 默认允许所有 Origin（渗透工具）；可后续加 `-ws-origin` |
-| 诱饵 | `-http-backend` 反代；否则 `/health`、`/version`、404 |
-| 代理 | HTTP CONNECT / SOCKS5，支持认证 |
-| 保活 | ping/pong，默认 25s；超时关闭连接 |
-| 日志 | WS 升级失败只记录 debug 级别，避免暴露指纹 |
+### 3.2 `--decoy-backend`
 
-### 与 chisel 的对比
+`--decoy-backend` 让 WS/WSS 监听端把非 WebSocket Upgrade 的普通 HTTP
+请求反向代理到真实站点；未设置时继续使用默认静态诱饵页：
 
-| 能力 | chisel | XProxy 本设计 |
-|---|---|---|
-| WebSocket 传输 | ✅ | ✅ |
-| TLS / wss | ✅ | ✅ |
-| 证书固定 | SSH 指纹 | TLS SHA-256 指纹 |
-| mTLS | ✅ | ✅ |
-| 诱饵后端 | `--backend` | `-http-backend` |
-| 上游代理 | ✅ HTTP/SOCKS5 | ✅ HTTP/SOCKS5 |
-| 多路复用 | 单连接 SSH channel | 控制连接 + 每会话数据连接（WS） |
-| 多跳树形 | ❌ | ✅ |
-| 应用层 AEAD | SSH | ✅ v3 全帧 AEAD |
-| 文件传输 | ❌ | ✅ |
-| 端口复用 | ❌ | ✅（TCP 模式） |
-| UDP | ✅ | ❌（独立特性） |
-| 自动重连 | ✅ | ✅ `ConnectSupervisor`（指数退避 + 抖动） |
-| 依赖 | SSH + WS | WS + TLS，无 SSH |
+```bash
+xproxy edge --listen 127.0.0.1:9999 --passwd 'ChangeMe!' \
+  --transport ws --decoy-backend http://127.0.0.1:8080
+```
 
-## 8. 生命周期与错误处理
+- 仅对 `--listen` 且 `--transport ws|wss` 有意义；TCP 没有 HTTP 面。
+- 后端 URL 只接受 `http://host[:port]`：
+  - 不接受 HTTP 以外的 scheme、base path、query、fragment 或 userinfo；
+  - IPv6 必须使用 bracket；
+  - 非法 URL 在启动前以退出码 `2` 拒绝。
+- 普通 HTTP 请求会转发 method、path、query 和请求体；请求/响应按后端选择的
+  `Content-Length`、chunked 或 EOF framing 处理，并过滤 hop-by-hop headers。
+- 请求体上限 **1 MiB**（超出返回 `413`），单个请求/响应 head 上限
+  **16 KiB**；不支持的 `Expect` 返回 `417`，畸形请求返回 `400`。
+- 后端 DNS/拒绝连接/畸形响应返回 `502`；后端 connect 或响应 head 超时返回
+  `504`。
+- 后端 connect 使用 `LinkConfig.connect_timeout` 默认 **10s**；响应 head
+  **10s**；双向 body 读空闲 **30s**；向客户端写 **10s**。
+- decoy 请求在独立任务中执行并占用 listener 的 accept-concurrency permit；
+  已建立的 WS 连接和后续 WS 握手不会被单个慢后端阻塞，但 decoy 与 WS 共享
+  accept 并发预算。
+- 真实后端只支持明文 HTTP；当前没有 TLS-to-backend。
+- 该 flag 只影响 listener 的非 Upgrade 请求，不改变 WebSocket 或 Noise 路径。
 
-- **Dial**：`HandshakeTimeout` 45s（可配），失败返回错误并关闭底层连接。
-- **Listen**：`http.Server` 在后台 `Serve`；`Accept` 从 channel 取已升级连接。
-- **关闭**：`wsListener.Close` 关闭 HTTP server、listener 和所有活跃 WS 连接；`wsConn.Close` 幂等。
-- **背压**：accept channel 容量 128；满时关闭新连接，避免内存无限增长。
-- **保活**：每个 `wsConn` 一个 ping goroutine；写失败或读超时关闭连接。
-- **重连**：connect 模式的链路由 `ConnectSupervisor` 维护；短连接失败按指数退避重试，稳定超过 5s 后重置退避。
-- **并发**：`wsConn` 只允许一个 reader；写用 mutex 保护；`Close` 可并发。
-- **错误**：升级失败、子协议不匹配、路径不匹配都走诱饵，不返回 101。
+## 4. 保活、超时与重连
 
-## 9. 测试计划
+以下是当前运行时的固定默认值，**CLI 尚未提供 keepalive/reconnect 调参
+flags**：
 
-### 单元测试（`netio`）
+- TCP keepalive：默认 **30s**；TCP_NODELAY 始终开启。
+- 应用层 liveness ping：每 **30s** 一次（wire 控制面）。
+- 拨号连接超时：默认 **10s**；WS/WSS 握手预算默认 **10s**。
+- 重连退避：首次 **500ms**，之后 **2x**；无 jitter；无限次数。
+  - hub 主动拨号的退避上限为 **10s**；
+  - edge 主动拨号的退避上限为 **5s**。
+- 链路断开后剪枝 edge 子树并触发拓扑重同步；应用层在途流不会透明迁移。
 
-- TCP echo：Dial/Listen 往返。
-- WS echo：Dial/Listen 往返，大消息（> 1 个 v3 帧）。
-- 部分读：`Read` 缓冲区小于消息长度时正确拼接。
-- 并发 Accept：多个客户端同时连接。
-- 子协议：匹配升级；不匹配走诱饵。
-- 诱饵：`/health`、`/version`、404、`-http-backend` 反代。
-- TLS：自签证书 + `-tls-skip-verify`；CA 校验；指纹正确/错误；mTLS。
-- 保活：短间隔下空闲连接保持；停止 pong 后读超时。
-- 代理：HTTP CONNECT 和 SOCKS5 的 dial 路径（可用本地测试代理）。
-- 关闭：`Close` 唤醒阻塞 `Accept`/`Read`，无 goroutine 泄漏。
+不要在前置反代/云代理上把空闲超时设置得短于应用层 **30s** ping；具体部署见
+[deploy-wss.md](deploy-wss.md)。
 
-### 集成测试（`node`）
+## 5. WebSocket framing 与限制
 
-- 现有 TCP 握手测试保持通过。
-- 新增 WS 握手：`netio.ListenNode` + `netio.DialNode` + `ServerInitConnection`/`ClentInitConnection` + 交换加密帧。
-- 新增 WSS 握手：自签证书 + 指纹固定。
-- `go test -race ./...` 必须干净。
+- TCP：Noise 消息使用 `u16` 长度前缀分帧；nonce/AEAD 位于 Noise 消息内部。
+- WS/WSS：每个 binary message 是一个 Noise message，不再叠加长度前缀；
+  读写适配器保证一条消息不会被合并到另一条消息。
+- 单个入站 WS 消息默认上限 **8 MiB**。
+- listener 的 accept 并发默认 **1024**；WS 与 decoy 共用该预算。
+- listener 读取 HTTP/WS 请求 head 的超时默认 **10s**，head 上限 **16 KiB**。
+- 不支持 HTTP/2 WebSocket，也不做 WebSocket 压缩。
 
-### 手工联调
+## 6. 最小示例
 
-- hub `--transport ws` + edge `--transport ws`：`topology`、`enter`、`proxy socks`、`file push`/`file pull`。
-- 两级拓扑：WS 多跳。
-- `curl http://server:port/` 返回诱饵页面；`curl -H 'Upgrade: websocket' ...` 不匹配子协议时也返回诱饵。
-- `-proxy socks5://...` 通过本地 SOCKS5 代理连接。
-- 错误指纹拒绝连接。
+```bash
+# TCP + 出站 HTTP CONNECT proxy
+xproxy edge --listen 0.0.0.0:9999 --passwd 'ChangeMe!'
+xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
+  --proxy http://user:pass@proxy.example:3128 \
+  --wait 1 --edge 1 --socks 11080 --stay
 
-## 10. 实施顺序
+# WS + 真实 decoy backend（前置反代终止 TLS 时常用）
+xproxy edge --listen 127.0.0.1:9999 --passwd 'ChangeMe!' \
+  --transport ws --decoy-backend http://127.0.0.1:8080
 
-1. **P0 传输核心**：`TransportConfig`、TCP/WS dial/listen、`wsConn`、`wsListener`、flag 注册、`InitNode`/`InitTCP` 接入。
-2. **P1 安全**：TLS/wss、CA、mTLS、SNI、指纹固定、读限制、握手超时。
-3. **P2 伪装与代理**：诱饵后端、`/health`、`/version`、自定义头、Host、HTTP CONNECT/SOCKS5 代理、keepalive。
-4. **P3 集成**：跳过 WS 模式下的 `PROTOCOL_FEATURE`、admin/agent 接线、多跳联调。
-5. **P4 文档与回归**：README/AGENTS、全平台构建、race 测试。
+# WSS listener（XProxy 自己终止 TLS）
+xproxy hub --listen 0.0.0.0:9999 --passwd 'ChangeMe!' \
+  --transport wss --tls-cert /path/fullchain.pem --tls-key /path/privkey.pem
+xproxy edge --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
+  --transport wss --tls-ca /path/ca.pem --tls-server-name xproxy.example
+```
 
-## 11. 风险与对策
-
-| 风险 | 对策 |
-|---|---|
-| `http.Server` 协商 HTTP/2 导致 Upgrade 失败 | 强制 `NextProtos: ["http/1.1"]`，清空 `TLSNextProto` |
-| 多 goroutine 并发写 WS 帧 | `wsConn.writeMu`；ping 用 `WriteControl`（gorilla 允许并发） |
-| 读 deadline 被上层清空导致保活失效 | `wsConn` 内部维护 `readDeadline`，`Read` 取 `min(userDeadline, keepaliveDeadline)` |
-| 数据连接很多，WS 升级开销 | 每会话一条长连接；后续可做多路复用 |
-| 端口复用与 WS 冲突 | 明确报错；文档说明二者互斥 |
-| 自签证书易被 MITM | 推荐 `-tls-fingerprint` 或 `-tls-ca`，不推荐裸 `-tls-skip-verify` |
-| 关闭时 goroutine 泄漏 | `wsListener` 跟踪活跃连接；测试用 `goleak` 思路检查 |
-| 旧客户端/服务端混用 | `-transport` 必须一致；版本不匹配时握手失败并记录 |
-
-## 12. 验收标准
-
-- `go build ./...`、`go vet ./...`、`go test -race ./...` 全绿。
-- `bash build.sh` 全平台通过。
-- TCP 模式行为与现在完全一致（回归测试）。
-- WS/WSS 模式完成 hub+edge 接入、`topology`、`proxy socks`、文件传输、两级拓扑。
-- 诱饵、子协议、指纹、代理、keepalive 均有测试覆盖。
-- 文档包含完整 flag 说明和 chisel 对比。
+前置 nginx/Caddy/Cloudflare、证书链、SNI、HTTP/1.1 Upgrade 和长连接超时见
+[deploy-wss.md](deploy-wss.md)。

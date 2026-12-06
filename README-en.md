@@ -93,8 +93,10 @@ xproxy edge --connect 10.0.0.5:9999 --passwd 'ChangeMe!'
 ## Subcommands
 
 ```text
-xproxy hub  [--listen host:port | --connect host:port] --passwd string [control flags]
-xproxy edge (--listen host:port | --connect host:port) --passwd string
+xproxy hub  [--listen host:port | --connect host:port] --passwd string \
+  [--proxy URL] [--decoy-backend URL] [control flags]
+xproxy edge (--listen host:port | --connect host:port) --passwd string \
+  [--proxy URL] [--decoy-backend URL]
 xproxy ctl port-reuse start|stop --rhost host --rport port [--lport port] [--json]
 xproxy version
 ```
@@ -113,6 +115,8 @@ xproxy version
 |---|---|
 | `--listen host:port` | Listen for edge connections. |
 | `--connect host:port` | Connect to an edge listener. |
+| `--proxy URL` | Outbound HTTP CONNECT / SOCKS5 proxy for `--connect` dials only; supports `http://`, `https://`, `socks5://`, `socks5h://`, and userinfo. |
+| `--decoy-backend URL` | Real backend for non-Upgrade HTTP requests on a WS/WSS listener; requires `--listen` and `--transport ws\|wss`. |
 | `--passwd string` | Set the per-hop Noise authentication password. |
 | `-c, --command commands` | Execute commands separated by `;` or newlines. |
 | `--script file` | Read batch commands from a file. |
@@ -138,6 +142,8 @@ Long-lived tunnels (`proxy socks`, `forward local`, `forward remote`, `bind`,
 |---|---|
 | `--listen host:port` | Listen for a hub connection. |
 | `--connect host:port` | Connect to a hub listener. |
+| `--proxy URL` | Outbound HTTP CONNECT / SOCKS5 proxy for `--connect` dials only; supports `http://`, `https://`, `socks5://`, `socks5h://`, and userinfo. |
+| `--decoy-backend URL` | Real backend for non-Upgrade HTTP requests on a WS/WSS listener; requires `--listen` and `--transport ws\|wss`. |
 | `--passwd string` | Set the per-hop Noise authentication password. |
 
 ### Transport and WSS
@@ -148,6 +154,8 @@ rustls/ring:
 | Flag | Description |
 |---|---|
 | `--transport wss` | WebSocket over TLS. |
+| `--proxy URL` | Outbound dialing only: `http://`/`https://` (HTTP CONNECT) or `socks5://`/`socks5h://`, with optional userinfo. |
+| `--decoy-backend URL` | WS/WSS listener only: reverse-proxy non-Upgrade requests to `http://host[:port]`; the static decoy page remains the default. |
 | `--tls-cert PEM` / `--tls-key PEM` | WSS listener certificate chain and private key; both are required together. |
 | `--tls-ca PEM` | Extra CA bundle(s) trusted by WSS dials; repeatable. |
 | `--tls-fingerprint SHA-256` | Pin the WSS server leaf certificate by 64-hex SHA-256 fingerprint. |
@@ -158,15 +166,44 @@ TLS flags require `--transport wss`. Listeners use cert/key; dials use CA,
 fingerprint, SNI, or skip-verify. The CLI does not currently expose
 client-certificate mTLS flags.
 
+`--proxy` accepts only scheme + optional userinfo + host + port: no path,
+query, or fragment; bare IPv6 must be bracketed; whitespace, control characters,
+and backslashes in the host are rejected. Listener-only use or a malformed
+URL/scheme exits `2` before opening the network, and credentials are redacted
+from logs, errors, and `Debug`. Without the flag behavior is unchanged.
+
+`--decoy-backend` accepts only `http://host[:port]` (no path, query, fragment,
+userinfo, or `https` backend). It forwards method/path/query/body, handles
+`Content-Length` and chunked framing, caps request bodies at 1 MiB and heads at
+16 KiB, and filters hop-by-hop headers. Backend failures map to 502/504 and
+oversized/unsupported requests to 413/417. A slow backend uses the listener's
+accept-concurrency budget and does not block established WebSockets.
+
+Current fixed runtime defaults: TCP keepalive 30s; wire application ping 30s;
+reconnect backoff 500ms initial, 2x, no jitter, unlimited (hub cap 10s, edge cap
+5s). The CLI does **not** yet expose keepalive/reconnect tuning flags.
+
 ```bash
+# Hub dialing out through an HTTP CONNECT proxy
+xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
+  --proxy http://user:pass@proxy.example:3128
+
+# WS listener with a real HTTP decoy backend
+xproxy edge --listen 127.0.0.1:9999 --passwd 'ChangeMe!' \
+  --transport ws --decoy-backend http://127.0.0.1:8080
+
 # WSS listener
 xproxy hub --listen 0.0.0.0:9999 --passwd 'ChangeMe!' \
-  --transport wss --tls-cert /path/server.crt --tls-key /path/server.key
+  --transport wss --tls-cert /path/fullchain.pem --tls-key /path/privkey.pem
 
 # WSS dialer (choose CA, fingerprint, or skip-verify)
 xproxy edge --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
   --transport wss --tls-ca /path/ca.crt --tls-server-name xproxy.example
 ```
+
+See the [WSS deployment guide](docs/deploy-wss.md) for nginx, Caddy, and
+Cloudflare examples, paths, SNI, certificate chains, and long-lived connection
+timeouts.
 
 ## Control commands
 
@@ -301,5 +338,6 @@ Reproduction command and environment notes will live in
 [`tests/bench/README.md`](tests/bench/README.md).
 
 See [docs/protocol.md](docs/protocol.md), [docs/transport.md](docs/transport.md),
-and [docs/troubleshooting.md](docs/troubleshooting.md) for protocol, transport,
-and troubleshooting details.
+[docs/deploy-wss.md](docs/deploy-wss.md), and
+[docs/troubleshooting.md](docs/troubleshooting.md) for protocol, transport,
+WSS deployment, and troubleshooting details.

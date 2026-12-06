@@ -293,6 +293,8 @@ rustls/ring and exposes these flags on both `hub` and `edge`:
 | Flag | Notes |
 |---|---|
 | `--transport wss` | WebSocket over TLS. |
+| `--proxy URL` | Outbound dialing only: HTTP CONNECT (`http://`, `https://`) or SOCKS5 (`socks5://`, `socks5h://`), optional userinfo. |
+| `--decoy-backend URL` | WS/WSS listener only: reverse-proxy non-Upgrade requests to a plain `http://host[:port]` backend. |
 | `--tls-cert PEM` / `--tls-key PEM` | WSS listener certificate chain and private key; both required together. |
 | `--tls-ca PEM` | Extra CA bundle(s) for WSS dials; repeatable. |
 | `--tls-fingerprint SHA-256` | Pin the WSS server leaf certificate by 64-hex SHA-256 fingerprint. |
@@ -303,15 +305,43 @@ TLS flags require `--transport wss`. Listener flags are cert/key; dial flags are
 CA, fingerprint, SNI, or skip-verify. Client-certificate mTLS is not exposed on
 the CLI.
 
+`--proxy` is connect-only and rejected with exit `2` for listener-only or
+connect-less invocations. Its URL accepts no path/query/fragment; bare IPv6 must
+be bracketed; malformed scheme/host/port exits `2` before network work, and
+credentials are redacted from logs/errors/`Debug`. It is not the front reverse
+proxy from the deployment guide.
+
+`--decoy-backend` requires `--listen` with `--transport ws|wss`; it accepts only
+an `http://host[:port]` authority (no path, query, fragment, userinfo, or
+`https` backend). Without it the static decoy page is unchanged. Ordinary
+requests forward method/path/query/body; request bodies are capped at 1 MiB and
+heads at 16 KiB, hop-by-hop headers are filtered, and backend failures map to
+502/504 (oversized/unsupported requests to 413/417). Slow backend exchanges use
+the listener accept-concurrency budget without blocking established WebSockets.
+
+Current fixed defaults are TCP keepalive 30s and wire application ping 30s;
+reconnect backoff is 500ms initial / 2x / no jitter / unlimited (hub cap 10s,
+edge cap 5s). There are no keepalive/reconnect CLI flags yet.
+
 ```bash
 # WSS listener
 xproxy hub --listen 0.0.0.0:9999 --passwd 'ChangeMe!' \
-  --transport wss --tls-cert /path/server.crt --tls-key /path/server.key
+  --transport wss --tls-cert /path/fullchain.pem --tls-key /path/privkey.pem
 
 # WSS dialer (choose CA, fingerprint, or skip-verify)
 xproxy edge --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
   --transport wss --tls-ca /path/ca.crt --tls-server-name xproxy.example
+
+# Hub dialing out through an HTTP CONNECT proxy
+xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
+  --proxy http://user:pass@proxy.example:3128
+
+# WS listener with a real HTTP decoy backend
+xproxy edge --listen 127.0.0.1:9999 --passwd 'ChangeMe!' \
+  --transport ws --decoy-backend http://127.0.0.1:8080
 ```
+
+nginx/Caddy/Cloudflare deployment details: [deploy-wss.md](deploy-wss.md).
 
 ## 6. Python client
 

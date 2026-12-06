@@ -88,8 +88,10 @@ xproxy edge --connect 10.0.0.5:9999 --passwd 'ChangeMe!'
 ## 子命令
 
 ```text
-xproxy hub  [--listen host:port | --connect host:port] --passwd string [控制参数]
-xproxy edge (--listen host:port | --connect host:port) --passwd string
+xproxy hub  [--listen host:port | --connect host:port] --passwd string \
+  [--proxy URL] [--decoy-backend URL] [控制参数]
+xproxy edge (--listen host:port | --connect host:port) --passwd string \
+  [--proxy URL] [--decoy-backend URL]
 xproxy ctl port-reuse start|stop --rhost host --rport port [--lport port] [--json]
 xproxy version
 ```
@@ -108,6 +110,8 @@ xproxy version
 |---|---|
 | `--listen host:port` | 监听 edge 连接。 |
 | `--connect host:port` | 连接 edge 监听地址。 |
+| `--proxy URL` | 仅用于 `--connect` 出站拨号的 HTTP CONNECT / SOCKS5 代理；支持 `http://`、`https://`、`socks5://`、`socks5h://` 和 userinfo。 |
+| `--decoy-backend URL` | WS/WSS 监听端对非 Upgrade HTTP 请求反代的真实后端；需要 `--listen` 和 `--transport ws\|wss`。 |
 | `--passwd string` | 设置每跳 Noise 认证密码。 |
 | `-c, --command commands` | 执行以 `;` 或换行分隔的批量命令。 |
 | `--script file` | 从文件读取批量命令。 |
@@ -133,6 +137,8 @@ edge。长隧道（`proxy socks`、
 |---|---|
 | `--listen host:port` | 监听 hub 连接。 |
 | `--connect host:port` | 连接 hub 监听地址。 |
+| `--proxy URL` | 仅用于 `--connect` 出站拨号的 HTTP CONNECT / SOCKS5 代理；支持 `http://`、`https://`、`socks5://`、`socks5h://` 和 userinfo。 |
+| `--decoy-backend URL` | WS/WSS 监听端对非 Upgrade HTTP 请求反代的真实后端；需要 `--listen` 和 `--transport ws\|wss`。 |
 | `--passwd string` | 设置每跳 Noise 认证密码。 |
 
 ### 传输与 WSS
@@ -142,6 +148,8 @@ hub 与 edge 都支持 `--transport tcp|ws|wss`，默认 `tcp`。WSS 使用 rust
 | 参数 | 说明 |
 |---|---|
 | `--transport wss` | WebSocket over TLS。 |
+| `--proxy URL` | 仅用于 `--connect` 出站拨号：`http://`/`https://`（HTTP CONNECT）或 `socks5://`/`socks5h://`，支持 userinfo。 |
+| `--decoy-backend URL` | 仅 WS/WSS 监听端：非 Upgrade 请求反代到 `http://host[:port]` 真实后端；未设置时保持静态诱饵页。 |
 | `--tls-cert PEM` / `--tls-key PEM` | WSS 监听端证书链与私钥，必须成对提供。 |
 | `--tls-ca PEM` | WSS 拨号端额外信任的 CA bundle，可重复。 |
 | `--tls-fingerprint SHA-256` | WSS 拨号端固定服务端证书指纹（64 位十六进制）。 |
@@ -151,15 +159,41 @@ hub 与 edge 都支持 `--transport tcp|ws|wss`，默认 `tcp`。WSS 使用 rust
 TLS 参数只用于 `--transport wss`。监听端需要证书/私钥；拨号端使用 CA、
 指纹、SNI 或跳过校验。CLI 目前不暴露客户端证书 mTLS 参数。
 
+`--proxy` 只接受 scheme + 可选 userinfo + host + port；不允许 path、query、
+fragment，bare IPv6 必须加 bracket，host 不允许空白/控制字符/反斜杠。无
+`--connect` 时传参、非法 scheme/URL 都在打开网络前以退出码 `2` 拒绝，日志/
+错误中的凭证会脱敏；默认不存在代理时行为不变。
+
+`--decoy-backend` 仅接受 `http://host[:port]`，不接受 path、query、fragment、
+userinfo 或 `https` 后端。普通 HTTP 请求会转发 method/path/query/body，处理
+`Content-Length` 与 chunked，请求体上限 1 MiB、head 上限 16 KiB，并过滤
+hop-by-hop headers；后端失败返回 502/504，超限/不支持返回 413/417。慢后端
+使用 listener 的 accept 并发预算，不会阻塞已建立的 WebSocket。
+
+当前固定运行时默认值：TCP keepalive 30s；wire 应用层 ping 30s；重连首次
+500ms、2x、无 jitter、无限次数（hub 退避上限 10s，edge 上限 5s）。CLI
+尚未提供 keepalive/reconnect 调参 flags。
+
 ```bash
+# hub 通过 HTTP CONNECT 出站
+xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
+  --proxy http://user:pass@proxy.example:3128
+
+# WS listener 反代到真实 HTTP 后端
+xproxy edge --listen 127.0.0.1:9999 --passwd 'ChangeMe!' \
+  --transport ws --decoy-backend http://127.0.0.1:8080
+
 # WSS listener
 xproxy hub --listen 0.0.0.0:9999 --passwd 'ChangeMe!' \
-  --transport wss --tls-cert /path/server.crt --tls-key /path/server.key
+  --transport wss --tls-cert /path/fullchain.pem --tls-key /path/privkey.pem
 
 # WSS dialer (choose CA, fingerprint, or skip-verify)
 xproxy edge --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
   --transport wss --tls-ca /path/ca.crt --tls-server-name xproxy.example
 ```
+
+nginx/Caddy/Cloudflare、path、SNI、证书链与长连接超时见
+[docs/deploy-wss.md](docs/deploy-wss.md)。
 
 ## 控制命令
 
@@ -282,6 +316,6 @@ bash tests/docker/check-static.sh
 复现命令与环境说明将记录在
 [`tests/bench/README.md`](tests/bench/README.md)。
 
-协议、传输与故障排查见 [docs/protocol.md](docs/protocol.md)、
-[docs/transport.md](docs/transport.md)、
+协议、传输、WSS 部署与故障排查见 [docs/protocol.md](docs/protocol.md)、
+[docs/transport.md](docs/transport.md)、[docs/deploy-wss.md](docs/deploy-wss.md)、
 [docs/troubleshooting.md](docs/troubleshooting.md)。
