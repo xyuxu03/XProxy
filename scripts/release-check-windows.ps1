@@ -63,7 +63,7 @@ Pass "artifact is a non-empty PE image ($($item.Length) bytes)"
 # ---------------------------------------------------------------------------
 $versionOutput = (& $item.FullName version 2>&1 | Out-String).Trim()
 if ($LASTEXITCODE -ne 0) {
-    Fail "xproxy version exited with $LASTEXITCODE: $versionOutput"
+    Fail "xproxy version exited with ${LASTEXITCODE}: $versionOutput"
 }
 $expected = "xproxy $ExpectedVersion"
 if ($versionOutput -ne $expected) {
