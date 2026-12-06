@@ -28,10 +28,14 @@ RUSTFLAGS='-C target-feature=+crt-static' \
   cargo build --release --target x86_64-pc-windows-msvc
 ```
 
-Release artifacts are static Linux musl binaries for `x86_64`, `aarch64`,
-and `armv7` (`musleabihf`), plus a Windows `x86_64-pc-windows-msvc`
-artifact (`xproxy_x86_64-pc-windows-msvc.zip`). The release profile uses
+Release assets are **bare platform binaries** (no archive wrapper):
+`xproxy.linux-amd64`, `xproxy.linux-arm64`, `xproxy.linux-arm`,
+`xproxy.windows-amd64.exe`, plus `SHA256SUMS`. The release profile uses
 `lto=fat`, `codegen-units=1`, `panic=abort`, and `strip=symbols`.
+
+On Linux, `chmod +x` once after downloading and run the binary
+directly; on Windows, download `xproxy.windows-amd64.exe` and run it as
+is.
 
 The Windows artifact statically links the C runtime into the binary via
 `+crt-static` (it carries no VCRUNTIME/MSVCP DLL), but it is still a

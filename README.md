@@ -27,10 +27,13 @@ RUSTFLAGS='-C target-feature=+crt-static' \
   cargo build --release --target x86_64-pc-windows-msvc
 ```
 
-发布工作流构建 Linux musl 静态二进制：`x86_64`、`aarch64` 与
-`armv7`（`musleabihf`），并附带 Windows `x86_64-pc-windows-msvc`
-产物（`xproxy_x86_64-pc-windows-msvc.zip`）。发布配置使用
-`lto=fat`、`codegen-units=1`、`panic=abort`、`strip=symbols`。
+发布资产为各平台**裸二进制**（无归档包装）：`xproxy.linux-amd64`、
+`xproxy.linux-arm64`、`xproxy.linux-arm`、`xproxy.windows-amd64.exe`，
+以及 `SHA256SUMS`。发布配置使用 `lto=fat`、`codegen-units=1`、
+`panic=abort`、`strip=symbols`。
+
+Linux 下载后 `chmod +x` 一次即可直接运行；Windows 下载
+`xproxy.windows-amd64.exe` 直接运行。
 
 Windows 产物通过 `+crt-static` 把 C 运行时静态链接进二进制
 （不携带 VCRUNTIME/MSVCP DLL），但它仍是普通 PE 文件，依赖

@@ -18,10 +18,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - x86_64-unknown-linux-musl
-          - aarch64-unknown-linux-musl
-          - armv7-unknown-linux-musleabihf
+        include:
+          - target: x86_64-unknown-linux-musl
+            asset: xproxy.linux-amd64
+          - target: aarch64-unknown-linux-musl
+            asset: xproxy.linux-arm64
+          - target: armv7-unknown-linux-musleabihf
+            asset: xproxy.linux-arm
     steps:
       - uses: actions/checkout@v4
 
@@ -70,14 +73,16 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          artifact="xproxy_${{ matrix.target }}.tar.gz"
-          tar -czf "dist/${artifact}" -C "target/${{ matrix.target }}/release" xproxy
-          (cd dist && sha256sum "${artifact}" > "${artifact}.sha256")
+          # Bare binary, no archive wrapper. cp preserves the executable
+          # bit so the released Linux asset is runnable as downloaded
+          # (after the usual one-time `chmod +x`, which downloads cannot
+          # carry); the musl artifact itself ships static.
+          cp "target/${{ matrix.target }}/release/xproxy" "dist/${{ matrix.asset }}"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: xproxy-${{ matrix.target }}
+          name: ${{ matrix.asset }}
           path: dist/*
           if-no-files-found: error
 
@@ -153,13 +158,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          pwsh -NoProfile -Command "Compress-Archive -Path 'target/x86_64-pc-windows-msvc/release/xproxy.exe' -DestinationPath 'dist/xproxy_x86_64-pc-windows-msvc.zip' -Force"
-          (cd dist && sha256sum xproxy_x86_64-pc-windows-msvc.zip > xproxy_x86_64-pc-windows-msvc.zip.sha256)
+          # Bare binary, no archive wrapper: a plain exe runs as
+          # downloaded with no extraction step.
+          cp "target/x86_64-pc-windows-msvc/release/xproxy.exe" "dist/xproxy.windows-amd64.exe"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: xproxy-x86_64-pc-windows-msvc
+          name: xproxy.windows-amd64.exe
           path: dist/*
           if-no-files-found: error
 
@@ -181,7 +187,9 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum *.tar.gz *.zip > SHA256SUMS
+          # The explicit xproxy.* glob covers exactly the four bare
+          # binaries and cannot pick up SHA256SUMS itself.
+          sha256sum xproxy.* > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create release
