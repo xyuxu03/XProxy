@@ -113,12 +113,55 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-/// A backend port that refuses connections: bound once, then released.
-async fn refused_port() -> u16 {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    port
+/// Dial budget used by the refused-backend probe below: a candidate only
+/// counts as provably refused when the refusal lands *within* this window,
+/// which equals the connect budget of the test that consumes the port — so a
+/// probe-certified port can never fall into the 504 timeout branch.
+const REFUSAL_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// A backend port that provably refuses connections.
+///
+/// The previous helper bound an ephemeral port (`0`) and released it. On
+/// Windows the released port returns to the dynamic-port pool that every
+/// concurrent port-0 listener draws from, so another test's silent listener
+/// could claim it: the production dial then *succeeds*, waits for a response
+/// head, and the exchange ends in 504 no matter how large the budget is.
+/// Instead, dial fixed low ports — outside the ephemeral ranges of both Linux
+/// (32768+) and Windows (49152+), which port-0 listeners never pick — and
+/// accept a candidate only when it refuses immediately. A real listener, a
+/// timeout or an odd error skips the candidate with its reason recorded; if
+/// no candidate qualifies, the test fails loudly with the full probe log
+/// instead of quietly drifting into a 504.
+async fn find_refused_port() -> u16 {
+    // Well-known services that are never listening in CI, led by discard (9)
+    // and echo (7). Connecting to low ports needs no privilege on any
+    // supported platform.
+    const CANDIDATES: [u16; 8] = [9, 7, 1, 19, 17, 13, 11, 79];
+    let mut skipped: Vec<String> = Vec::new();
+    for port in CANDIDATES {
+        let attempt = tokio::time::timeout(
+            REFUSAL_PROBE_TIMEOUT,
+            tokio::net::TcpStream::connect(("127.0.0.1", port)),
+        )
+        .await;
+        match attempt {
+            // The only acceptable outcome: an immediate refusal — exactly what
+            // the production dial will observe moments later.
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                return port;
+            }
+            Ok(Ok(_)) => skipped.push(format!("{port}: something is listening")),
+            Ok(Err(error)) => skipped.push(format!("{port}: unexpected error {error}")),
+            Err(_) => skipped.push(format!(
+                "{port}: no refusal within {REFUSAL_PROBE_TIMEOUT:?} (ambiguous)"
+            )),
+        }
+    }
+    panic!(
+        "no provably-refused loopback port found (probed {CANDIDATES:?} with \
+         {REFUSAL_PROBE_TIMEOUT:?}): {}",
+        skipped.join("; ")
+    );
 }
 
 /// Run one decoy exchange over a duplex pair; returns what the "client" saw.
@@ -741,17 +784,18 @@ async fn backend_status_500_is_passed_through_verbatim() {
 
 #[tokio::test]
 async fn refused_backend_answers_502() {
-    let port = refused_port().await;
-    // fast (not hurry) connect budget: a Windows dial to a freshly
-    // released port can refuse slower than the 500ms hurry budget, and a
-    // slow refusal must still be classified as a *refusal* (502), never
-    // as a connect timeout (504). The wider window only tolerates the
-    // platform dial latency — the assertion stays exactly 502.
+    let port = find_refused_port().await;
+    // The port is probe-certified: it refused a direct dial within
+    // REFUSAL_PROBE_TIMEOUT, which equals this exchange's connect budget, so
+    // the production dial must classify as a refusal (502) — never as a
+    // timeout (504). A silent squatter on a released ephemeral port used to
+    // turn exactly this assertion into a 504 on Windows; the low-port probe
+    // removed that race instead of widening the timeout.
     let response = proxy_once(
         "GET / HTTP/1.1\r\nHost: probe.test\r\n\r\n",
         b"",
         port,
-        fast_timeouts(),
+        hurry_timeouts(),
     )
     .await;
     let text = String::from_utf8_lossy(&response).to_string();

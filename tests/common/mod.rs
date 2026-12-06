@@ -119,6 +119,55 @@ pub struct RecordedRequest {
 
 pub type Responder = Arc<dyn Fn(&RecordedRequest) -> Vec<u8> + Send + Sync>;
 
+/// Dial budget for the refused-port probe: a candidate only counts as
+/// provably refused when the refusal lands within this window, matching the
+/// budgets the consuming tests use for backend dials.
+pub const REFUSAL_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Find a loopback port that provably refuses connections.
+///
+/// Binding an ephemeral port (0) and releasing it is NOT deterministic on
+/// Windows: the freed port returns to the dynamic-port pool shared by every
+/// concurrent port-0 listener, so another test's silent listener can claim it
+/// and the decoy dial then *succeeds*, turning an expected 502 into a 504
+/// regardless of the connect budget. Instead this probes fixed low ports —
+/// outside the ephemeral ranges of Linux (32768+) and Windows (49152+), which
+/// port-0 listeners never pick — and accepts a candidate only when a direct
+/// dial is refused immediately. Anything else (real listener, timeout, odd
+/// error) is skipped with the reason recorded; when no candidate qualifies
+/// the caller panics with the full probe log instead of testing against a
+/// silent squatter.
+pub async fn find_refused_port() -> u16 {
+    // Well-known services that are never listening in CI, led by discard (9)
+    // and echo (7). Connecting to low ports needs no privilege anywhere.
+    const CANDIDATES: [u16; 8] = [9, 7, 1, 19, 17, 13, 11, 79];
+    let mut skipped: Vec<String> = Vec::new();
+    for port in CANDIDATES {
+        let attempt = tokio::time::timeout(
+            REFUSAL_PROBE_TIMEOUT,
+            tokio::net::TcpStream::connect(("127.0.0.1", port)),
+        )
+        .await;
+        match attempt {
+            // The only acceptable outcome: an immediate refusal — exactly what
+            // the backend dial under test will observe moments later.
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                return port;
+            }
+            Ok(Ok(_)) => skipped.push(format!("{port}: something is listening")),
+            Ok(Err(error)) => skipped.push(format!("{port}: unexpected error {error}")),
+            Err(_) => skipped.push(format!(
+                "{port}: no refusal within {REFUSAL_PROBE_TIMEOUT:?} (ambiguous)"
+            )),
+        }
+    }
+    panic!(
+        "no provably-refused loopback port found (probed {CANDIDATES:?} with \
+         {REFUSAL_PROBE_TIMEOUT:?}): {}",
+        skipped.join("; ")
+    );
+}
+
 /// A loopback HTTP origin for the decoy backend: one connection per request,
 /// records every request (head + body) and answers via `responder`.
 pub async fn spawn_decoy_backend(

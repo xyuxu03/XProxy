@@ -18,8 +18,8 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 
 use common::{
-    free_ports, logs, read_json_line, read_until_ready, run_curl_probe, spawn_decoy_backend,
-    stop_all,
+    find_refused_port, free_ports, logs, read_json_line, read_until_ready, run_curl_probe,
+    spawn_decoy_backend, stop_all,
 };
 
 async fn run_curl(extra: &[&str]) -> Result<String, String> {
@@ -742,13 +742,10 @@ async fn edge_decoy_backend_success_and_error_paths() {
     }))
     .await;
 
-    // A port that refuses connections (bound once, then released).
-    let refused_port = {
-        let l = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind refused port");
-        l.local_addr().expect("refused addr").port()
-    };
+    // A port that provably refuses connections (probe-certified low port):
+    // a released ephemeral port can be claimed by another test's silent
+    // listener on Windows, which would turn the expected 502 into a 504.
+    let refused_port = find_refused_port().await;
 
     let base = std::env::temp_dir().join(format!(
         "xproxy-edge-decoy-{}-{}",
