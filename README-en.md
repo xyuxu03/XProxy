@@ -3,7 +3,9 @@
 XProxy is a Rust tree-shaped multi-hop proxy for authorized penetration testing.
 A hub is the control root and edges connect to a parent, forming a tree. Every
 hop is independently Noise-encrypted, and business streams and RPC are
-multiplexed with yamux. One static binary, no OpenSSL dependency.
+multiplexed with yamux. Linux releases are static musl binaries; the Windows
+release is a PE with a statically linked CRT and still uses system DLLs. Neither
+depends on OpenSSL.
 
 Version: **3.0.0**.
 

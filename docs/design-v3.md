@@ -173,6 +173,10 @@ JSONL 或退出码，默认行为保持不变。
   console close/logoff/shutdown=143。`ctl port-reuse` 仅 Linux 可用，其它平台
   在联网前以退出码 `2` 明确拒绝。Windows 文本语法保留盘符/UNC 反斜杠，文件
   路径继续使用 `PathBuf`。
+- 发布资产使用裸二进制 `xproxy.linux-amd64`、`xproxy.linux-arm64`、
+  `xproxy.linux-arm` 与 `xproxy.windows-amd64.exe`，附统一 `SHA256SUMS`；不使用
+  tar.gz/zip 或逐资产 `.sha256`。Windows 目标为 `x86_64-pc-windows-msvc` 且启用
+  `+crt-static`，仍依赖 Windows 系统 DLL，不宣称零系统依赖。
 
 部署与运维说明见 [`deploy-wss.md`](deploy-wss.md) 和
 [`transport.md`](transport.md)。

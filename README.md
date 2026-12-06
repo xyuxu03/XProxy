@@ -2,7 +2,8 @@
 
 XProxy 是一个 Rust 编写的树形多跳代理，面向授权渗透测试。hub 作为控制根，多个
 edge 逐级接入形成树形拓扑；每一跳独立 Noise 加密，业务流与 RPC 通过 yamux 复用。
-单一静态二进制，不依赖 OpenSSL。
+Linux 发布为静态 musl 单二进制；Windows 发布为静态 CRT 的 PE（仍依赖系统
+DLL）。两端均不依赖 OpenSSL。
 
 版本：**3.0.0**。
 
