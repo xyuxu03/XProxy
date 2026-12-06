@@ -113,25 +113,24 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-/// Dial budget used by the refused-backend probe below: a candidate only
+/// Dial budget used by the Unix refused-port probe below: a candidate only
 /// counts as provably refused when the refusal lands *within* this window,
 /// which equals the connect budget of the test that consumes the port — so a
 /// probe-certified port can never fall into the 504 timeout branch.
+#[cfg(not(target_os = "windows"))]
 const REFUSAL_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// A backend port that provably refuses connections.
+/// (Unix only) A low port that provably refuses connections.
 ///
-/// The previous helper bound an ephemeral port (`0`) and released it. On
-/// Windows the released port returns to the dynamic-port pool that every
-/// concurrent port-0 listener draws from, so another test's silent listener
-/// could claim it: the production dial then *succeeds*, waits for a response
-/// head, and the exchange ends in 504 no matter how large the budget is.
-/// Instead, dial fixed low ports — outside the ephemeral ranges of both Linux
-/// (32768+) and Windows (49152+), which port-0 listeners never pick — and
-/// accept a candidate only when it refuses immediately. A real listener, a
-/// timeout or an odd error skips the candidate with its reason recorded; if
-/// no candidate qualifies, the test fails loudly with the full probe log
-/// instead of quietly drifting into a 504.
+/// Binding an ephemeral port (`0`) and releasing it is NOT deterministic:
+/// the freed port returns to the dynamic-port pool that every concurrent
+/// port-0 listener draws from, so another test's silent listener could claim
+/// it. Instead, dial fixed low ports — outside the ephemeral range, which
+/// port-0 listeners never pick — and accept a candidate only when it refuses
+/// immediately. This probe must NOT be used on Windows: the CI runners drop
+/// low-port dials entirely (job 145968807940 timed out on all candidates),
+/// so Windows uses the 0.0.0.0 fixture from [`unreachable_backend`].
+#[cfg(not(target_os = "windows"))]
 async fn find_refused_port() -> u16 {
     // Well-known services that are never listening in CI, led by discard (9)
     // and echo (7). Connecting to low ports needs no privilege on any
@@ -164,33 +163,46 @@ async fn find_refused_port() -> u16 {
     );
 }
 
+/// Explicit port paired with the `0.0.0.0` Windows fixture (see
+/// [`unreachable_backend`]): any port works because the address itself is
+/// unreachable, and a fixed low port keeps the URL stable in diagnostics.
+#[cfg(target_os = "windows")]
+const WINDOWS_UNREACHABLE_PORT: u16 = 9;
+
+/// Host and port of a backend that the decoy proxy deterministically cannot
+/// reach, so the exchange must answer 502 (a real dial failure) and never 504.
+///
+/// * Windows: `0.0.0.0:<port>`. Connecting to the unspecified address fails
+///   immediately with os error 10049 / WSAEADDRNOTAVAIL
+///   (`ErrorKind::AddrNotAvailable`) — CI-verified and independent of
+///   firewall state or refusal timing. Note this is NOT
+///   `ConnectionRefused`; it is the AddrNotAvailable error path. Low ports
+///   must not be probed on Windows: the CI runners drop low-port dials
+///   entirely (job 145968807940 timed out on all probe candidates).
+/// * Unix: a probe-certified low port that refuses immediately
+///   (ECONNREFUSED). `0.0.0.0` is NOT usable there — connecting to it hits
+///   loopback, which is exactly what a real listener may occupy.
+async fn unreachable_backend() -> (String, u16) {
+    #[cfg(target_os = "windows")]
+    {
+        ("0.0.0.0".to_string(), WINDOWS_UNREACHABLE_PORT)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        ("127.0.0.1".to_string(), find_refused_port().await)
+    }
+}
+
 /// Run one decoy exchange over a duplex pair; returns what the "client" saw.
+/// The backend is always loopback; use [`spawn_proxy`] directly for a
+/// different backend host (e.g. the Windows `0.0.0.0` unreachable fixture).
 async fn proxy_once(
     head: &str,
     remainder: &[u8],
     backend_port: u16,
     timeouts: DecoyTimeouts,
 ) -> Vec<u8> {
-    let (mut client_side, proxy_side) = tokio::io::duplex(256 * 1024);
-    let decoy = DecoyConfig {
-        backend: Some(DecoyBackend {
-            host: "127.0.0.1".into(),
-            port: backend_port,
-        }),
-        ..DecoyConfig::default()
-    };
-    let request = DecoyRequest {
-        io: Box::new(proxy_side),
-        peer: "127.0.0.1:64999".parse().unwrap(),
-        head: Bytes::from(head.to_owned()),
-        remainder: Bytes::from(remainder.to_vec()),
-        decoy,
-        cfg: Arc::new(LinkConfig::new(TransportMode::Ws)),
-        timeouts,
-    };
-    let permit: OwnedSemaphorePermit = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
-    tokio::spawn(run_decoy_request(request, permit));
-
+    let mut client_side = spawn_proxy("127.0.0.1", backend_port, head, remainder, timeouts).await;
     client_side
         .write_all(head.as_bytes())
         .await
@@ -210,17 +222,20 @@ async fn proxy_once(
 }
 
 /// Spawn the decoy proxy task over a duplex pair and return the client half
-/// for step-by-step (interactive) request writing.
+/// for step-by-step (interactive) request writing. The backend host is a
+/// parameter so platform-specific fixtures (e.g. `0.0.0.0` on Windows) are
+/// not silently rewritten to loopback.
 async fn spawn_proxy(
+    backend_host: &str,
+    backend_port: u16,
     head: &str,
     remainder: &[u8],
-    backend_port: u16,
     timeouts: DecoyTimeouts,
 ) -> tokio::io::DuplexStream {
     let (client_side, proxy_side) = tokio::io::duplex(256 * 1024);
     let decoy = DecoyConfig {
         backend: Some(DecoyBackend {
-            host: "127.0.0.1".into(),
+            host: backend_host.to_string(),
             port: backend_port,
         }),
         ..DecoyConfig::default()
@@ -783,21 +798,35 @@ async fn backend_status_500_is_passed_through_verbatim() {
 }
 
 #[tokio::test]
-async fn refused_backend_answers_502() {
-    let port = find_refused_port().await;
-    // The port is probe-certified: it refused a direct dial within
-    // REFUSAL_PROBE_TIMEOUT, which equals this exchange's connect budget, so
-    // the production dial must classify as a refusal (502) — never as a
-    // timeout (504). A silent squatter on a released ephemeral port used to
-    // turn exactly this assertion into a 504 on Windows; the low-port probe
-    // removed that race instead of widening the timeout.
-    let response = proxy_once(
+async fn unreachable_backend_answers_502() {
+    let (backend_host, backend_port) = unreachable_backend().await;
+    // The fixture is certified unreachable: on Unix a direct dial to the
+    // probe-certified low port refuses immediately (ECONNREFUSED); on Windows
+    // a dial to 0.0.0.0:<port> fails immediately with os error 10049 /
+    // WSAEADDRNOTAVAIL (`ErrorKind::AddrNotAvailable`) — NOT
+    // ConnectionRefused, and independent of firewall behavior or refusal
+    // timing. Both are non-timeout dial failures and must classify as a
+    // refusal (502), never as a connect timeout (504), so the hurry budget
+    // stays exactly as tight as for every other failure-mapping test. The
+    // fixture host is passed verbatim to the backend config (never rewritten
+    // to loopback).
+    let mut client = spawn_proxy(
+        &backend_host,
+        backend_port,
         "GET / HTTP/1.1\r\nHost: probe.test\r\n\r\n",
         b"",
-        port,
         hurry_timeouts(),
     )
     .await;
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: probe.test\r\n\r\n")
+        .await
+        .expect("write request head");
+    let mut response = Vec::new();
+    client
+        .read_to_end(&mut response)
+        .await
+        .expect("read decoy response");
     let text = String::from_utf8_lossy(&response).to_string();
     assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text:?}");
     assert!(!text.to_ascii_lowercase().contains("xproxy"), "{text:?}");
@@ -1054,7 +1083,7 @@ async fn expect_100_continue_client_waits_then_sends_body() {
     let head = "POST /wait HTTP/1.1\r\nHost: probe.test\r\nExpect: 100-continue\r\nContent-Length: 9\r\n\r\n";
     // The head was already consumed by the listener read (DecoyRequest.head):
     // the duplex socket starts right after it, so nothing is written first.
-    let mut client = spawn_proxy(head, b"", port, fast_timeouts()).await;
+    let mut client = spawn_proxy("127.0.0.1", port, head, b"", fast_timeouts()).await;
 
     // The interim response must arrive before any body is sent.
     let mut interim = vec![0u8; "HTTP/1.1 100 Continue\r\n\r\n".len()];

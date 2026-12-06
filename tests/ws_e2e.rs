@@ -18,8 +18,8 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 
 use common::{
-    find_refused_port, free_ports, logs, read_json_line, read_until_ready, run_curl_probe,
-    spawn_decoy_backend, stop_all,
+    find_unreachable_backend_url, free_ports, logs, read_json_line, read_until_ready,
+    run_curl_probe, spawn_decoy_backend, stop_all,
 };
 
 async fn run_curl(extra: &[&str]) -> Result<String, String> {
@@ -719,7 +719,7 @@ async fn ws_decoy_backend_proxies_http_alongside_socks() {
 }
 
 /// An edge WS listener with `--decoy-backend`: success paths plus the error
-/// mapping (refused backend → 502, oversized body → 413) over real binaries.
+/// mapping (unreachable backend → 502, oversized body → 413) over real binaries.
 #[tokio::test]
 async fn edge_decoy_backend_success_and_error_paths() {
     let ports = free_ports(3);
@@ -742,10 +742,12 @@ async fn edge_decoy_backend_success_and_error_paths() {
     }))
     .await;
 
-    // A port that provably refuses connections (probe-certified low port):
-    // a released ephemeral port can be claimed by another test's silent
-    // listener on Windows, which would turn the expected 502 into a 504.
-    let refused_port = find_refused_port().await;
+    // A backend the proxy deterministically cannot reach: on Unix a
+    // probe-certified low port (immediate ECONNREFUSED), on Windows
+    // http://0.0.0.0:9 (immediate WSAEADDRNOTAVAIL, os error 10049 — the
+    // runner drops low-port dials, so the refusal probe is unusable there).
+    // The URL is used verbatim; its authority is never rewritten.
+    let backend_url = find_unreachable_backend_url().await;
 
     let base = std::env::temp_dir().join(format!(
         "xproxy-edge-decoy-{}-{}",
@@ -785,7 +787,7 @@ async fn edge_decoy_backend_success_and_error_paths() {
             "--transport",
             "ws",
             "--decoy-backend",
-            &format!("http://127.0.0.1:{refused_port}"),
+            &backend_url,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -877,7 +879,10 @@ async fn edge_decoy_backend_success_and_error_paths() {
         "oversized body must answer 413, got {oversized:?}"
     );
     let (status, body, _) = refused;
-    assert_eq!(status, 502, "refused backend must answer 502\n{log_text}");
+    assert_eq!(
+        status, 502,
+        "unreachable backend must answer 502\n{log_text}"
+    );
     assert!(
         !body.to_ascii_lowercase().contains("xproxy"),
         "fingerprint leaked: {body:?}"
