@@ -190,7 +190,12 @@ fn current_user() -> Result<String, String> {
 
 #[tokio::test]
 async fn ssh_pivot_attaches_edge_and_socks_reaches_target() {
-    for tool in ["/usr/sbin/sshd", "/usr/bin/ssh", "/usr/bin/ssh-keygen"] {
+    for tool in [
+        "/usr/sbin/sshd",
+        "/usr/bin/ssh",
+        "/usr/bin/ssh-keygen",
+        "/usr/bin/pgrep",
+    ] {
         assert!(
             Path::new(tool).is_file(),
             "required SSH tool is unavailable: {tool}"
@@ -460,6 +465,43 @@ async fn ssh_pivot_attaches_edge_and_socks_reaches_target() {
         let logs = logs(&hub_log, &edge_log, &sshd_log);
         cleanup(&mut hub, &mut edge, &mut sshd, server, &base, &client_key).await;
         panic!("ssh pivot E2E failed: {error}\n{logs}");
+    }
+
+    // The pivot lifecycle claim, end to end on the production path: the
+    // hub exits normally (no kill), its runtime teardown drops the pivot
+    // transport, and the transport's drop guard must take the system
+    // `ssh -W` tree down with it. The process exit is awaited first so
+    // the observation is deterministic; then poll bounded for the sync
+    // kill to land in /proc.
+    // The hub must be fully gone before judging the ssh tree: its exit
+    // drops the runtime, the pivot transport, and the scoped ssh child
+    // (the drop guard kills synchronously during teardown).
+    if let Some(hub_process) = hub.as_mut() {
+        let _joined = tokio::time::timeout(Duration::from_secs(10), hub_process.wait())
+            .await
+            .expect("the exiting hub settles within 10s")
+            .expect("hub process alive");
+    }
+
+    let ssh_pattern = format!("ssh -W 127.0.0.1:{dport} ");
+    let linger_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let alive = std::process::Command::new("/usr/bin/pgrep")
+            .args(["-f", &ssh_pattern])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !alive {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < linger_deadline,
+            "the system ssh -W process outlived the hub: the pivot transport drop must tear it down"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     cleanup(&mut hub, &mut edge, &mut sshd, server, &base, &client_key).await;

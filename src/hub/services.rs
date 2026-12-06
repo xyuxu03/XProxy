@@ -203,32 +203,46 @@ impl HubRuntime {
         key: Option<&str>,
         _password: Option<&str>,
     ) -> Result<NodeRecord> {
-        let mut cmd = tokio::process::Command::new("ssh");
-        cmd.arg("-W").arg(format!("127.0.0.1:{dport}"));
-        cmd.arg("-p").arg(ssh_port.to_string());
-        cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
-        cmd.arg("-o").arg("ExitOnForwardFailure=yes");
-        cmd.arg("-o").arg("BatchMode=yes");
+        // System OpenSSH, `ssh -W` only: a one-shot stdio tunnel, no PTY
+        // and no interactive shell. The child is scope-managed by the
+        // platform layer (own process group / Job Object): killing the
+        // transport that owns it tears the whole ssh tree down.
+        let mut command = tokio::process::Command::new("ssh");
+        command.arg("-W").arg(format!("127.0.0.1:{dport}"));
+        command.arg("-p").arg(ssh_port.to_string());
+        command.arg("-o").arg("StrictHostKeyChecking=accept-new");
+        command.arg("-o").arg("ExitOnForwardFailure=yes");
+        command.arg("-o").arg("BatchMode=yes");
         if let Some(k) = key {
-            cmd.arg("-i").arg(k);
+            command.arg("-i").arg(k);
         }
-        cmd.arg(format!("{user}@{host}"));
-        cmd.stdin(std::process::Stdio::piped());
-        cmd.stdout(std::process::Stdio::piped());
-        cmd.stderr(std::process::Stdio::null());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| Error::Transport(format!("ssh spawn: {e}")))?;
+        command.arg(format!("{user}@{host}"));
+        command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut child = crate::platform::process::Child::spawn(command).map_err(|e| {
+            let hint = if cfg!(windows) {
+                " — the Windows OpenSSH Client optional feature must be \
+                 enabled so ssh.exe is on PATH"
+            } else {
+                ""
+            };
+            Error::Transport(format!("ssh spawn: {e}{hint}"))
+        })?;
+        // A missing pipe is a failed setup: returning drops the child,
+        // and the platform drop guard kills its tree — no ssh lingers.
         let stdin = child
-            .stdin
-            .take()
+            .take_stdin()
             .ok_or_else(|| Error::Transport("ssh stdin missing".into()))?;
         let stdout = child
-            .stdout
-            .take()
+            .take_stdout()
             .ok_or_else(|| Error::Transport("ssh stdout missing".into()))?;
-        // Read from ssh stdout, write to ssh stdin: the raw tunneled stream.
-        let io = IoPair::new(stdout, stdin);
+        // Read from ssh stdout, write to ssh stdin: the raw tunneled
+        // stream. The io owns the scoped ssh child: a failed handshake
+        // drops it here, a live link carries it until teardown — either
+        // way the ssh tree dies with the transport, never after it.
+        let io = IoPair::with_child(stdout, stdin, child);
         let sess = self
             .inner
             .driver
@@ -487,14 +501,34 @@ pub async fn accept_links(driver: Arc<NodeDriver>, listener: TcpListener, mut gu
 
 /// Two-way adapter around a (read-half, write-half) pair of tokio IO —
 /// used by the ssh pivot (`ssh -W` exposes the tunnel over stdin/stdout).
+///
+/// The pair can carry the scoped child behind the halves: the transport
+/// then owns the ssh process, and every transport end state — failed
+/// handshake, torn-down link, plain drop — takes the ssh tree with it
+/// through the platform drop guard.
 pub struct IoPair<R, W> {
     r: R,
     w: W,
+    /// Held for drop ownership only: dropping the transport kills the
+    /// scoped ssh tree through the platform drop guard. Never read on
+    /// purpose — the field exists to tie the lifetime.
+    #[allow(dead_code)]
+    child: Option<crate::platform::process::Child>,
 }
 
 impl<R, W> IoPair<R, W> {
     pub fn new(r: R, w: W) -> Self {
-        IoPair { r, w }
+        IoPair { r, w, child: None }
+    }
+
+    /// Carry `child` with the transport: it is killed when the transport
+    /// object is dropped (link teardown parks nothing behind).
+    pub fn with_child(r: R, w: W, child: crate::platform::process::Child) -> Self {
+        IoPair {
+            r,
+            w,
+            child: Some(child),
+        }
     }
 }
 
@@ -552,6 +586,115 @@ mod tests {
     use crate::wire::ctrl::{ControlMsg, Dest, Envelope, OpenAck};
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Unix/Linux: a failed `ssh` pivot handshake must not leak the ssh
+    /// process tree. The production path runs end to end with a *real*
+    /// scoped child: a fake `ssh` on a temp-PATH prefix stays silent
+    /// (holds the pipes, never speaks Noise), the attach times out at
+    /// the real handshake budget, and the fake's whole tree — one extra
+    /// backgrounded `sleep` included, so only the group kill can clean
+    /// it — must be gone afterwards. The transport drop guard does the
+    /// killing; no explicit cleanup runs.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ssh_pivot_attach_failure_kills_the_ssh_process_tree() {
+        /// /proc cmdline scanner, same probe as the fileops tree tests.
+        fn marker_alive(marker: &str) -> bool {
+            let dir = match std::fs::read_dir("/proc") {
+                Ok(d) => d,
+                Err(_) => return false,
+            };
+            for entry in dir.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                if let Ok(cmdline) = std::fs::read_to_string(format!("/proc/{name}/cmdline")) {
+                    if cmdline.contains(marker) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        /// Scope guard: keeps the PATH mutation test-local despite the
+        /// test harness running all tests in one process.
+        struct TempPath {
+            previous: String,
+        }
+        impl Drop for TempPath {
+            fn drop(&mut self) {
+                std::env::set_var("PATH", &self.previous);
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "xproxy-ssh-attachfail-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&base).expect("create fake bin dir");
+        // A marker namespace distinct from the fileops tree tests (also
+        // pid-derived), so parallel lib tests can never collide probes.
+        let marker = format!("999888777.{}", std::process::id());
+        let fake = base.join("ssh");
+        std::fs::write(
+            &fake,
+            format!("#!/bin/sh\nsleep {marker} &\nsleep {marker}\n"),
+        )
+        .expect("write fake ssh");
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
+            .expect("make the fake ssh executable");
+        let previous = std::env::var("PATH").unwrap_or_default();
+        std::env::set_var("PATH", format!("{}:{previous}", base.display()));
+        let _restore = TempPath { previous };
+
+        assert!(
+            !marker_alive(&marker),
+            "precondition: no stale marker processes from earlier runs"
+        );
+
+        let link = testkit::boot_with_executor("edge@sshfail").await;
+        let rt = link.rt.clone();
+
+        // The fake ssh never answers: the attach dies at the real
+        // handshake budget with Error::Auth (the pivot's classification
+        // of a failed tunnel bring-up).
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            rt.ssh_pivot("u", "127.0.0.1", 1022, 1022, None, None),
+        )
+        .await
+        .expect("the silent fake ssh must settle the attach");
+        let error = result.expect_err("a silent ssh tunnel must fail the attach");
+        assert!(
+            error.to_string().contains("ssh pivot attach failed"),
+            "expected the pivot's attach classification, got {error:?}"
+        );
+
+        // The transport drop (inside the failed attach) must have killed
+        // the whole fake ssh tree through the platform drop guard: the
+        // sleeps carry the marker in argv, so /proc tells the truth.
+        // Bounded poll: reaping a signalled tree is init-fast but not
+        // instantaneous.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if !marker_alive(&marker) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the fake ssh tree survived the failed pivot attach"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = link.session;
+    }
 
     /// A client-reachable twin of a tunnel's bound listener address.
     ///
