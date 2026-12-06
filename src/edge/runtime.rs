@@ -864,10 +864,18 @@ mod push_tests {
             receipt.error.contains("EOF") || receipt.error.contains("declared"),
             "receipt explains the short write: {receipt:?}"
         );
-        assert!(
-            !remote_path.exists(),
-            "partial file must be deleted after the rejection"
-        );
+        // The sink sends the failure receipt before its async cleanup
+        // finishes, so receipt arrival is not a deletion barrier. Poll the
+        // actual filesystem with a hard bound instead of assuming the
+        // scheduler already ran remove_file (Windows exposes this race).
+        let deletion_deadline = Instant::now() + Duration::from_secs(5);
+        while remote_path.exists() {
+            assert!(
+                Instant::now() < deletion_deadline,
+                "partial file must be deleted after the rejection"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// Byte-counted receipt read over the sink's data stream (mirrors the
