@@ -1640,7 +1640,14 @@ mod tests {
         // The quoted prompt form keeps the shell-appended `2>&1` (and its
         // leading space) outside the prompt text: with `set /p xp=...` the
         // space lands in the prompt, with `set /p "xp=..."` it does not.
-        format!("<nul set /p \"xp={text}\"")
+        //
+        // The explicit `& exit 0` defines the SUCCESS status of this
+        // helper command — it does not mask an exec failure: `set /p`
+        // ends with errorlevel 1 when its stdin hits EOF (the whole point
+        // of `<nul`), so the printed probe would otherwise report
+        // Exit(1) and read as a bogus failure. A real failure (wrong
+        // output, wrong status) still fails the exact assertions below.
+        format!("<nul set /p \"xp={text}\" & exit 0")
     }
 
     /// Platform snippet that prints `text` (with one newline) and then

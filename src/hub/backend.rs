@@ -488,9 +488,12 @@ mod tests {
         let snippet = "printf hub-exec-output";
         #[cfg(windows)]
         // Prints without a trailing newline (the `set /p` prompt trick);
-        // the quoted prompt form keeps the shell-appended ` 2>&1` out of
-        // the printed text, and the platform shell merges stderr itself.
-        let snippet = "<nul set /p \"xp=hub-exec-output\"";
+        // the quoted prompt keeps the shell-appended `2>&1` out of the
+        // printed text. The explicit `& exit 0` defines the SUCCESS
+        // status of the probe command — `set /p` ends with errorlevel 1
+        // on the `<nul` EOF, which would otherwise fake a failed exec —
+        // it does not mask anything: output and exit code stay asserted.
+        let snippet = "<nul set /p \"xp=hub-exec-output\" & exit 0";
         let output = tokio::time::timeout(Duration::from_secs(10), backend.exec(snippet))
             .await
             .expect("exec timed out")

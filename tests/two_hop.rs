@@ -730,10 +730,12 @@ async fn two_hop_exec_returns_real_output_from_deep_edge() {
     #[cfg(unix)]
     let command = format!("printf {expected}");
     #[cfg(windows)]
-    // The quoted prompt form keeps the trailing `2>&1` (added by the
-    // platform shell) out of the printed text: the marker must arrive
-    // byte-exact.
-    let command = format!("<nul set /p \"xp={expected}\"");
+    // The quoted prompt keeps the trailing `2>&1` (added by the platform
+    // shell) out of the printed text, and the explicit `& exit 0` defines
+    // the SUCCESS status of the probe: `set /p` ends with errorlevel 1 on
+    // the `<nul` EOF, which would otherwise fake a failed exec. Output is
+    // still asserted byte-exact.
+    let command = format!("<nul set /p \"xp={expected}\" & exit 0");
 
     let setup: Result<(), String> = async {
         h.send(json!({
