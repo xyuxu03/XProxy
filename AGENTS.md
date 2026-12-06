@@ -98,6 +98,7 @@ Reproduction command and environment notes will live in
 | core | `src/core/` | `PeerId`, topology actor, `SessionTable`, errors. |
 | wire | `src/wire/` | Noise handshake, CBOR control messages, yamux sessions. |
 | transport | `src/transport/` | TCP/WS/WSS, TLS, reconnect, keepalive, backpressure. |
+| platform | `src/platform/` | Platform shells, process groups/Job Objects, shutdown events. |
 | hub | `src/hub/` | Hub runtime, listeners, forwarding targets. |
 | edge | `src/edge/` | SOCKS5, local/remote forwarding, files, exec, pivot. |
 | control | `src/control/` | `Command`, `Executor`, JSONL, TTY, shorthand. |
@@ -228,6 +229,13 @@ preserve the shell snippet; JSON arrays are argv lists quoted for `/bin/sh`.
 Result data contains `output`, `exit_code`, `signal`, `status`, and `human`;
 nonzero exits are completed command results, not fake successes. The TTY
 frontend is a local control shell, not a remote PTY.
+
+Execution uses `/bin/sh -c` on Unix and `cmd.exe /S /C` on Windows. JSON argv
+keeps its POSIX quoting contract; Windows shell snippets use cmd syntax. Every
+exec/SSH child is scoped by a Unix process group or a Windows Job Object, and
+both explicit cleanup and dropping the transport kill the whole process tree.
+Windows Ctrl-C/Break maps to 130 and console close/logoff/shutdown to 143.
+`ctl port-reuse` is Linux-only and exits 2 on other platforms before dialing.
 
 JSONL uses one object per line with `v=1`:
 

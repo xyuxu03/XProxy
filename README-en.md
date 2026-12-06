@@ -256,9 +256,13 @@ timeouts.
 
 `exec` is command-oriented, not an interactive shell: a command is required.
 Text and JSON string/object forms preserve the shell snippet exactly; a JSON
-array is treated as an argv list and shell-quoted for `/bin/sh`. Result data
-contains `output`, `exit_code`, `signal`, `status`, and `human`. A nonzero exit
-code is a completed command result, not a fake success.
+array is treated as an argv list and shell-quoted for `/bin/sh`. Unix runs
+`/bin/sh -c`; Windows runs `cmd.exe /S /C`. JSON argv keeps the POSIX quoting
+contract, while Windows shell snippets use cmd syntax. Every exec/SSH child is
+scoped by a Unix process group or Windows Job Object, so explicit cleanup and
+transport teardown kill the whole process tree. Result data contains `output`,
+`exit_code`, `signal`, `status`, and `human`. A nonzero exit code is a completed
+command result, not a fake success.
 
 `file push` succeeds only after the remote sink returns a byte-counted receipt;
 `file push` and `file pull` report `{"bytes": N}`. The control result does not
@@ -313,8 +317,9 @@ xproxy ctl port-reuse stop --rhost 192.168.204.135 --rport 80
 ```
 
 `--rhost` and `--rport` are required. `--lport` is validated and echoed for
-scripts that track the local redirect port, but is not sent. Use `SIGINT` or
-`SIGTERM` to clean up rules.
+scripts that track the local redirect port, but is not sent. Port reuse is
+Linux-only; other platforms exit `2` before any dial. Use `SIGINT` or `SIGTERM`
+to clean up rules.
 
 ## Verification
 

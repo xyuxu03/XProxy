@@ -142,8 +142,12 @@ runtime event is still `topology`.
 `exec` is command-oriented: provide `exec <command...>` (or an equivalent
 JSON string/array/object). Text and JSON string/object forms preserve the shell
 snippet exactly; a JSON array is an argv list and is shell-quoted for `/bin/sh`.
-There is no interactive remote shell mode; the TTY frontend is only a local control shell. Result data reports collected output plus the
-real termination status:
+Execution uses `/bin/sh -c` on Unix and `cmd.exe /S /C` on Windows; JSON argv
+keeps the POSIX quoting contract, while Windows shell snippets use cmd syntax.
+Every exec/SSH child belongs to a process group (Unix) or Job Object (Windows),
+so explicit cleanup and transport teardown kill the whole process tree. There is
+no interactive remote shell mode; the TTY frontend is only a local control
+shell. Result data reports collected output plus the real termination status:
 
 - `exit_code`: numeric exit code, or `null` when not an exit.
 - `signal`: signal number, or `null` when not signal-terminated.

@@ -243,7 +243,10 @@ nginx/Caddy/Cloudflare、path、SNI、证书链与长连接超时见
 | `tunnel close <id>` | 关闭指定隧道。 |
 
 `exec` 不是交互式 shell：必须提供命令。文本和 JSON 字符串/对象保留原始 shell
-片段；JSON 数组按 argv 列表为 `/bin/sh` 安全引用后执行。结果数据包含
+片段；JSON 数组按 argv 列表为 `/bin/sh` 安全引用后执行。Unix 使用
+`/bin/sh -c`，Windows 使用 `cmd.exe /S /C`；JSON argv 保持 POSIX 引用契约，
+Windows 原始命令按 cmd 语义执行。所有 exec/SSH 子进程由 Unix process group
+或 Windows Job Object 管理，显式清理和链路拆除都会杀整棵进程树。结果数据包含
 `output`、`exit_code`、`signal`、`status` 和 `human`；非零退出码是已完成的
 命令结果，不再伪造成功。
 
@@ -297,7 +300,8 @@ xproxy ctl port-reuse stop --rhost 192.168.204.135 --rport 80
 ```
 
 `--rhost` 与 `--rport` 必填。`--lport` 仅供脚本记录本地重定向端口，程序校验后
-不会发送。使用 `SIGINT`/`SIGTERM` 退出以清理规则。
+不会发送。该功能仅支持 Linux，其它平台在联网前以退出码 `2` 明确拒绝。
+使用 `SIGINT`/`SIGTERM` 退出以清理规则。
 
 ## 验证
 

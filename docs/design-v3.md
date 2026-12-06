@@ -19,6 +19,7 @@ TCP → [TLS/WSS] → Noise 帧 → yamux → streams
 | core | `src/core/` | PeerId、Topology actor、SessionTable、错误 | A |
 | wire | `src/wire/` | Noise 握手、CBOR 控制报文、yamux 会话 | A |
 | transport | `src/transport/` | TCP/WS/WSS、TLS、重连、心跳、背压 | B |
+| platform | `src/platform/` | 平台 shell、进程组/Job Object、控制台关闭事件 | A+C |
 | hub | `src/hub/` | hub 运行时、监听、转发目标 | A+C |
 | edge | `src/edge/` | SOCKS5、正/反转发、文件、exec、pivot | A+C |
 | control | `src/control/` | Command、Executor、JSONL、TTY、shorthand | C |
@@ -129,6 +130,8 @@ Close{stream_id, reason}
 
 tokio、snow、yamux、tokio-tungstenite、tokio-rustls/rustls（`ring`，禁 `aws_lc_rs`）、
 clap、serde + ciborium（线上）、serde_json（控制面）、tracing、bytes、dashmap、tokio-util。
+平台依赖按 target 限定：Unix 使用 `libc` 做进程组信号，Windows 使用 `windows-sys`
+做 Job Object 与线程恢复；不改变其它平台的依赖图。
 发布：musl 静态，`lto=fat codegen-units=1 panic=abort strip=symbols`，`cargo zigbuild`。
 
 ## 9. 验收
@@ -161,6 +164,15 @@ JSONL 或退出码，默认行为保持不变。
   设置任一 flag 时构造 `RetryPolicy`：未指定项沿用角色默认值，min/max 必须
   >0 且 max>=min，count 0 表示无限、N>=1 为 `Some(N)`；Supervisor 算法与
   `XT::supervisor` 公共行为不变。
+- 平台执行模型：`exec` 在 Unix 使用 `/bin/sh -c`，Windows 使用
+  `cmd.exe /S /C`；JSON argv 保留既有 POSIX `/bin/sh` 引用契约，Windows 原始
+  字符串/对象命令按 cmd 语义执行，不通过改变 wire target 来猜测目标 OS。
+  所有 exec/SSH 子进程在 Unix 进入独立 process group，Windows 在恢复初始线程前
+  加入 `KILL_ON_JOB_CLOSE` Job Object；显式清理和意外 drop 都杀整棵树。
+- 平台关闭事件：Unix 保持 SIGINT=130、SIGTERM=143；Windows Ctrl-C/Break=130，
+  console close/logoff/shutdown=143。`ctl port-reuse` 仅 Linux 可用，其它平台
+  在联网前以退出码 `2` 明确拒绝。Windows 文本语法保留盘符/UNC 反斜杠，文件
+  路径继续使用 `PathBuf`。
 
 部署与运维说明见 [`deploy-wss.md`](deploy-wss.md) 和
 [`transport.md`](transport.md)。
