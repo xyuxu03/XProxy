@@ -22,11 +22,23 @@ cargo build --release
 
 # Static musl release (requires cargo-zigbuild and zig)
 cargo zigbuild --release --target x86_64-unknown-linux-musl
+
+# Windows release build (C runtime statically linked into the binary)
+RUSTFLAGS='-C target-feature=+crt-static' \
+  cargo build --release --target x86_64-pc-windows-msvc
 ```
 
-Release artifacts are static Linux musl binaries for `x86_64`, `aarch64`, and
-`armv7` (`musleabihf`). The release profile uses `lto=fat`,
-`codegen-units=1`, `panic=abort`, and `strip=symbols`.
+Release artifacts are static Linux musl binaries for `x86_64`, `aarch64`,
+and `armv7` (`musleabihf`), plus a Windows `x86_64-pc-windows-msvc`
+artifact (`xproxy_x86_64-pc-windows-msvc.zip`). The release profile uses
+`lto=fat`, `codegen-units=1`, `panic=abort`, and `strip=symbols`.
+
+The Windows artifact statically links the C runtime into the binary via
+`+crt-static` (it carries no VCRUNTIME/MSVCP DLL), but it is still a
+plain PE file that depends on the Windows system DLLs (such as
+`kernel32`, `ws2_32`, `bcrypt`) — it is not a zero-system-dependency
+binary. The core surface (hub/edge/SOCKS/forward/exec/file) is covered
+end to end by the `windows-latest` CI.
 
 ## Core concepts
 

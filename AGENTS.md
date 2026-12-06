@@ -34,6 +34,12 @@ Crates are fetched from the rsproxy.cn mirror configured in
 `~/.cargo/config.toml`. Do not commit `target/` or `Cargo.lock` changes that are
 not required by a dependency change.
 
+The release workflow ships a Windows `x86_64-pc-windows-msvc` artifact
+alongside the musl binaries (`RUSTFLAGS='-C target-feature=+crt-static'
+cargo build --release --target x86_64-pc-windows-msvc`): the C runtime is
+statically linked into the binary, but it is still a plain PE that depends on
+the Windows system DLLs — not a zero-system-dependency artifact.
+
 ### Docker E2E
 
 ```bash

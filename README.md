@@ -21,11 +21,22 @@ cargo build --release
 
 # musl 静态发布（需要 cargo-zigbuild 与 zig）
 cargo zigbuild --release --target x86_64-unknown-linux-musl
+
+# Windows 发布构建（C 运行时静态链接进二进制）
+RUSTFLAGS='-C target-feature=+crt-static' \
+  cargo build --release --target x86_64-pc-windows-msvc
 ```
 
 发布工作流构建 Linux musl 静态二进制：`x86_64`、`aarch64` 与
-`armv7`（`musleabihf`）。发布配置使用 `lto=fat`、
-`codegen-units=1`、`panic=abort`、`strip=symbols`。
+`armv7`（`musleabihf`），并附带 Windows `x86_64-pc-windows-msvc`
+产物（`xproxy_x86_64-pc-windows-msvc.zip`）。发布配置使用
+`lto=fat`、`codegen-units=1`、`panic=abort`、`strip=symbols`。
+
+Windows 产物通过 `+crt-static` 把 C 运行时静态链接进二进制
+（不携带 VCRUNTIME/MSVCP DLL），但它仍是普通 PE 文件，依赖
+Windows 系统 DLL（如 `kernel32`、`ws2_32`、`bcrypt`），不是
+“零系统依赖”的产物。核心功能（hub/edge/SOCKS/forward/exec/file）
+由 `windows-latest` CI 全量测试覆盖。
 
 ## 核心概念
 
