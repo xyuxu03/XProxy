@@ -314,13 +314,21 @@ async fn ssh_pivot_attaches_edge_and_socks_reaches_target_on_windows() {
                 .map_err(|error| format!("write admin authorized_keys: {error}"))?;
         }
         // The file must be admin/SYSTEM-owned with no inherited ACEs —
-        // wrong ACLs make sshd ignore the file under StrictModes.
-        let _ = std::process::Command::new("icacls.exe")
+        // wrong ACLs make sshd ignore the file under StrictModes. An
+        // ACL failure must fail the smoke here and now, not masquerade
+        // as a mysterious auth failure three steps later.
+        let acl = std::process::Command::new("icacls.exe")
             .arg(admin_path)
             .args(["/inheritance:r", "/grant", "Administrators:F", "/grant", "SYSTEM:F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .output()
+            .map_err(|error| format!("icacls spawn: {error}"))?;
+        if !acl.status.success() {
+            return Err(format!(
+                "icacls failed on {}: {}",
+                admin_path.display(),
+                String::from_utf8_lossy(&acl.stderr)
+            ));
+        }
 
         let sshd_config = base.join("sshd_config");
         std::fs::write(
@@ -381,7 +389,12 @@ async fn ssh_pivot_attaches_edge_and_socks_reaches_target_on_windows() {
                 passwd,
                 "--json",
             ])
+            // HOME for the portable behavior and USERPROFILE for the
+            // win32 fallback: together every Win32 OpenSSH build keeps
+            // known_hosts/run state inside the temp home instead of the
+            // real user profile.
             .env("HOME", &home)
+            .env("USERPROFILE", &home)
             .env_remove("SSH_AUTH_SOCK")
             .env_remove("SSH_AGENT_PID")
             .stdin(Stdio::piped())
@@ -420,7 +433,7 @@ async fn ssh_pivot_attaches_edge_and_socks_reaches_target_on_windows() {
 
         send_request(
             &mut hub_stdin,
-            json!({"v":1,"id":"t1","type":"request","cmd":"topology"}),
+            json!({"v":1,"id":"t1","type":"request","cmd":"topo"}),
         )
         .await?;
         let topology = within(read_result(&mut reader, "t1")).await?;

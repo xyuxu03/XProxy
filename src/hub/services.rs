@@ -203,11 +203,34 @@ impl HubRuntime {
         key: Option<&str>,
         _password: Option<&str>,
     ) -> Result<NodeRecord> {
+        // The public command always delegates to the system `ssh`; the
+        // path is only injectable through the internal helper for the
+        // pivot lifecycle tests (no PATH mutation anywhere).
+        self.ssh_pivot_with("ssh", user, host, ssh_port, dport, key, _password)
+            .await
+    }
+
+    /// The pivot with an explicit ssh program path — the public
+    /// [`Self::ssh_pivot`] always passes "ssh"; tests inject a fake
+    /// absolute path instead of touching process-wide PATH. Narrow
+    /// allow: grouping the arguments would churn the frozen public
+    /// signature whose shape this helper mirrors 1:1.
+    #[allow(clippy::too_many_arguments)]
+    async fn ssh_pivot_with(
+        self: &Arc<Self>,
+        ssh_program: &str,
+        user: &str,
+        host: &str,
+        ssh_port: u16,
+        dport: u16,
+        key: Option<&str>,
+        _password: Option<&str>,
+    ) -> Result<NodeRecord> {
         // System OpenSSH, `ssh -W` only: a one-shot stdio tunnel, no PTY
         // and no interactive shell. The child is scope-managed by the
         // platform layer (own process group / Job Object): killing the
         // transport that owns it tears the whole ssh tree down.
-        let mut command = tokio::process::Command::new("ssh");
+        let mut command = tokio::process::Command::new(ssh_program);
         command.arg("-W").arg(format!("127.0.0.1:{dport}"));
         command.arg("-p").arg(ssh_port.to_string());
         command.arg("-o").arg("StrictHostKeyChecking=accept-new");
@@ -589,12 +612,14 @@ mod tests {
 
     /// Unix/Linux: a failed `ssh` pivot handshake must not leak the ssh
     /// process tree. The production path runs end to end with a *real*
-    /// scoped child: a fake `ssh` on a temp-PATH prefix stays silent
-    /// (holds the pipes, never speaks Noise), the attach times out at
-    /// the real handshake budget, and the fake's whole tree — one extra
-    /// backgrounded `sleep` included, so only the group kill can clean
-    /// it — must be gone afterwards. The transport drop guard does the
-    /// killing; no explicit cleanup runs.
+    /// scoped child: a fake `ssh` injected as an absolute program path
+    /// (the process-wide PATH stays untouched, so parallel tests in the
+    /// same process are unaffected) stays silent (holds the pipes,
+    /// never speaks Noise), the attach times out at the real handshake
+    /// budget, and the fake's whole tree — one extra backgrounded
+    /// `sleep` included, so only the group kill can clean it — must be
+    /// gone afterwards. The transport drop guard does the killing; no
+    /// explicit cleanup runs.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn ssh_pivot_attach_failure_kills_the_ssh_process_tree() {
@@ -619,17 +644,6 @@ mod tests {
             false
         }
 
-        /// Scope guard: keeps the PATH mutation test-local despite the
-        /// test harness running all tests in one process.
-        struct TempPath {
-            previous: String,
-        }
-        impl Drop for TempPath {
-            fn drop(&mut self) {
-                std::env::set_var("PATH", &self.previous);
-            }
-        }
-
         let base = std::env::temp_dir().join(format!(
             "xproxy-ssh-attachfail-{}-{}",
             std::process::id(),
@@ -648,9 +662,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
             .expect("make the fake ssh executable");
-        let previous = std::env::var("PATH").unwrap_or_default();
-        std::env::set_var("PATH", format!("{}:{previous}", base.display()));
-        let _restore = TempPath { previous };
 
         assert!(
             !marker_alive(&marker),
@@ -662,10 +673,21 @@ mod tests {
 
         // The fake ssh never answers: the attach dies at the real
         // handshake budget with Error::Auth (the pivot's classification
-        // of a failed tunnel bring-up).
+        // of a failed tunnel bring-up). The fake is injected as an
+        // absolute program path through the internal helper — the
+        // process-wide PATH is never touched, so parallel tests are
+        // unaffected.
         let result = tokio::time::timeout(
             Duration::from_secs(30),
-            rt.ssh_pivot("u", "127.0.0.1", 1022, 1022, None, None),
+            rt.ssh_pivot_with(
+                fake.to_string_lossy().as_ref(),
+                "u",
+                "127.0.0.1",
+                1022,
+                1022,
+                None,
+                None,
+            ),
         )
         .await
         .expect("the silent fake ssh must settle the attach");

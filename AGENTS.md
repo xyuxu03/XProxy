@@ -78,8 +78,9 @@ windows-core CI job installs the OpenSSH Server capability and runs
 `cargo test --test ssh_pivot_windows`, a real smoke that tunnels through a
 per-run `sshd.exe` (publickey-only, StrictModes, a pinned `PermitOpen`) and
 asserts the ssh process tree dies with the pivot transport. Outside CI that
-smoke only runs with `XPROXY_WINDOWS_SSH_SMOKE=1`; its pass status is only a
-claim once the windows CI is green.
+smoke only runs with `XPROXY_WINDOWS_SSH_SMOKE=1`. The smoke's Windows behavior
+is verified only by the windows-latest pipeline; nothing here claims it passes
+until that CI is green.
 
 ### Current performance snapshot
 
