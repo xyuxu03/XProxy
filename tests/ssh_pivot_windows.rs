@@ -25,7 +25,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -151,6 +151,26 @@ fn tool_path(program: &str) -> PathBuf {
         .find(|line| !line.is_empty())
         .unwrap_or_else(|| panic!("where.exe {program} returned no path"));
     PathBuf::from(path)
+}
+
+/// Checked `icacls` rewriter: every ACL/ownership mutation must succeed
+/// loudly here — a silent failure would only resurface later as an
+/// opaque publickey rejection in the preflight three steps down.
+fn icacls_checked(path: &Path, args: &[&str]) -> Result<(), String> {
+    let output = std::process::Command::new("icacls.exe")
+        .arg(path)
+        .args(args)
+        .output()
+        .map_err(|error| format!("icacls spawn: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "icacls {} {:?} failed: {}",
+            path.display(),
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(())
 }
 
 /// Restores every machine-visible thing the smoke may touch. Every field
@@ -313,10 +333,24 @@ async fn ssh_pivot_attaches_edge_and_socks_reaches_target_on_windows() {
             }
         }
 
+        // The Win32 OpenSSH client refuses private keys whose ACL lets
+        // anyone else read them (UNPROTECTED PRIVATE KEY FILE): pin the
+        // owner to the running user, strip inherited ACEs and leave the
+        // account alone with Full control. Not a weakening — the
+        // opposite: only the key's own user may touch it.
+        icacls_checked(&client_key, &["/setowner", user.as_str()])?;
+        icacls_checked(&client_key, &["/inheritance:r"])?;
+        let client_grant = format!("{user}:F");
+        icacls_checked(&client_key, &["/grant", client_grant.as_str()])?;
+
         // Install the client key for an administrator account the only
         // way a Win32 sshd accepts without weakening StrictModes: the
-        // administrators_authorized_keys file, ACL-corrected. The
-        // Cleanup guard restores the previous content afterwards.
+        // administrators_authorized_keys file. The Win32 server ignores
+        // that file unless its OWNER is Administrators or SYSTEM and its
+        // ACEs allow exactly those two — the exact failure mode seen in
+        // the first CI round ("Failed publickey for ... [preauth]" with
+        // only /grant applied). The Cleanup guard restores the previous
+        // content afterwards.
         let admin_path = Path::new(ADMIN_KEYS);
         if let Some(parent) = admin_path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| format!("mkdir sshd dir: {error}"))?;
@@ -335,22 +369,15 @@ async fn ssh_pivot_attaches_edge_and_socks_reaches_target_on_windows() {
             std::fs::write(admin_path, authorized)
                 .map_err(|error| format!("write admin authorized_keys: {error}"))?;
         }
-        // The file must be admin/SYSTEM-owned with no inherited ACEs —
-        // wrong ACLs make sshd ignore the file under StrictModes. An
-        // ACL failure must fail the smoke here and now, not masquerade
-        // as a mysterious auth failure three steps later.
-        let acl = std::process::Command::new("icacls.exe")
-            .arg(admin_path)
-            .args(["/inheritance:r", "/grant", "Administrators:F", "/grant", "SYSTEM:F"])
-            .output()
-            .map_err(|error| format!("icacls spawn: {error}"))?;
-        if !acl.status.success() {
-            return Err(format!(
-                "icacls failed on {}: {}",
-                admin_path.display(),
-                String::from_utf8_lossy(&acl.stderr)
-            ));
-        }
+        // Owner first (the requirement the Win32 sshd actually checks),
+        // then the ACE hygiene with no inherited ACEs. Both checked:
+        // an ACL failure must fail the smoke here and now, not
+        // masquerade as an auth failure three steps later.
+        icacls_checked(admin_path, &["/setowner", "Administrators"])?;
+        icacls_checked(
+            admin_path,
+            &["/inheritance:r", "/grant", "Administrators:F", "/grant", "SYSTEM:F"],
+        )?;
 
         let sshd_config = base.join("sshd_config");
         std::fs::write(
@@ -368,7 +395,7 @@ async fn ssh_pivot_attaches_edge_and_socks_reaches_target_on_windows() {
                  PermitOpen 127.0.0.1:{dport}\n\
                  GatewayPorts no\n\
                  StrictModes yes\n\
-                 LogLevel VERBOSE\n",
+                 LogLevel DEBUG3\n",
                 host_key.display(),
             ),
         )
@@ -388,6 +415,70 @@ async fn ssh_pivot_attaches_edge_and_socks_reaches_target_on_windows() {
                 .spawn()
                 .map_err(|error| format!("sshd spawn: {error}"))?,
         );
+
+        // Listen barrier (not an error retry): wait until the per-run
+        // sshd actually accepts TCP, so the preflight separates "sshd
+        // never started" from any authentication problem.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match tokio::net::TcpStream::connect(("127.0.0.1", sshd_port)).await {
+                Ok(_probe) => break,
+                Err(error) => {
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "sshd never listened on 127.0.0.1:{sshd_port}: {error}\n{}",
+                            read_all_logs(&base)
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+
+        // A REAL OpenSSH client preflight — same key, same isolated
+        // HOME/USERPROFILE, same accept-new posture as the pivot below —
+        // proving the publickey path end to end before the XProxy pivot
+        // is wired. It cannot substitute for the pivot: its success is a
+        // prerequisite, never the smoke result. A failure carries the
+        // client stderr plus the DEBUG3 sshd log verbatim.
+        let preflight = tokio::time::timeout(
+            Duration::from_secs(60),
+            Command::new(tool_path("ssh.exe"))
+                .arg("-p")
+                .arg(sshd_port.to_string())
+                .arg("-o")
+                .arg("StrictHostKeyChecking=accept-new")
+                .arg("-o")
+                .arg("BatchMode=yes")
+                .arg("-i")
+                .arg(&client_key)
+                .arg(format!("{user}@127.0.0.1"))
+                .arg("echo xproxy-ssh-ready")
+                .env("HOME", &home)
+                .env("USERPROFILE", &home)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| "ssh publickey preflight timed out".to_string())?
+        .map_err(|error| format!("ssh preflight spawn: {error}"))?;
+        if !preflight.status.success() {
+            return Err(format!(
+                "ssh publickey preflight failed (status {}):\nclient stderr: {}\n{}",
+                preflight.status,
+                String::from_utf8_lossy(&preflight.stderr),
+                read_all_logs(&base)
+            ));
+        }
+        let marker = String::from_utf8_lossy(&preflight.stdout).trim().to_string();
+        if marker != "xproxy-ssh-ready" {
+            return Err(format!(
+                "ssh publickey preflight printed {marker:?} instead of the ready marker"
+            ));
+        }
 
         let edge_stderr = std::fs::File::create(base.join("edge.err")).expect("create edge log");
         cleanup.edge = Some(
