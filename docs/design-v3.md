@@ -1,7 +1,7 @@
 # XProxy v3 设计契约（冻结）
 
-本文件是实现的唯一契约。子代理不得修改模块边界、公共 API、协议字段和退出码。
-任何变更必须先由主代理评审并更新本文件。
+本文件是实现的唯一契约。修改模块边界、公共 API、协议字段或退出码前，必须先评审
+并同步更新本文件。
 
 ## 1. 定位
 
@@ -14,16 +14,16 @@
 TCP → [TLS/WSS] → Noise 帧 → yamux → streams
 ```
 
-| 模块 | 目录 | 职责 | 负责 |
-|---|---|---|---|
-| core | `src/core/` | PeerId、Topology actor、SessionTable、错误 | A |
-| wire | `src/wire/` | Noise 握手、CBOR 控制报文、yamux 会话 | A |
-| transport | `src/transport/` | TCP/WS/WSS、TLS、重连、心跳、背压 | B |
-| platform | `src/platform/` | 平台 shell、进程组/Job Object、控制台关闭事件 | A+C |
-| hub | `src/hub/` | hub 运行时、监听、转发目标 | A+C |
-| edge | `src/edge/` | SOCKS5、正/反转发、文件、exec、pivot | A+C |
-| control | `src/control/` | Command、Executor、JSONL、TTY、shorthand | C |
-| ctl | `src/ctl.rs` | port-reuse 等工具命令 | C |
+| 模块 | 目录 | 职责 |
+|---|---|---|
+| core | `src/core/` | PeerId、Topology actor、SessionTable、错误 |
+| wire | `src/wire/` | Noise 握手、CBOR 控制报文、yamux 会话 |
+| transport | `src/transport/` | TCP/WS/WSS、TLS、重连、心跳、背压 |
+| platform | `src/platform/` | 平台 shell、进程组/Job Object、控制台关闭事件 |
+| hub | `src/hub/` | hub 运行时、监听、转发目标 |
+| edge | `src/edge/` | SOCKS5、正/反转发、文件、exec、pivot |
+| control | `src/control/` | Command、Executor、JSONL、TTY、shorthand |
+| ctl | `src/ctl.rs` | port-reuse 等工具命令 |
 
 yamux 的 **stream 0 固定为控制流（RPC）**；每个业务会话一条独立 stream。
 
@@ -142,7 +142,7 @@ clap、serde + ciborium（线上）、serde_json（控制面）、tracing、byte
 - 断线重连后隧道恢复，无内存/FD 泄漏。
 - 与 `legacy/go` 同机吞吐对比无显著回退。
 
-## 10. v3.x additive CLI/transport knobs（主代理已批准）
+## 10. v3.x additive CLI/transport knobs
 
 本节仅记录向后兼容的传输增量；不修改 §3–§9 的冻结协议、公共 API、控制面
 JSONL 或退出码，默认行为保持不变。

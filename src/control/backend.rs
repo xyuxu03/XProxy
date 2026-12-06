@@ -1,8 +1,8 @@
 //! Runtime seam between the control frontends and the hub/edge runtime.
 //!
 //! The control plane is deliberately runtime-agnostic: [`Backend`] is the only
-//! type it knows about. Agent A's hub runtime implements this trait (or supplies
-//! an adapter) and hands it to [`crate::control::run`]. That keeps the JSONL
+//! type it knows about. The hub runtime implements this trait (or supplies an
+//! adapter) and hands it to [`crate::control::run`]. That keeps the JSONL
 //! protocol, grammar and exit codes unit-testable without a live network.
 //!
 //! Every method returns the JSON object placed in the JSONL `data` field. The

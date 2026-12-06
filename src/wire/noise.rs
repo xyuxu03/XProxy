@@ -37,7 +37,7 @@ const PSK_SLOT: u8 = 3;
 const MAX_NOISE_MSG: usize = 65535;
 const MAX_PLAINTEXT: usize = MAX_NOISE_MSG - 16;
 
-/// How Noise messages are delimited on the raw link. Agent B's transport
+/// How Noise messages are delimited on the raw link. The transport layer
 /// picks the variant per link type; plain TCP uses `Prefix`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Framing {
