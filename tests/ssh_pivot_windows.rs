@@ -567,6 +567,18 @@ async fn ssh_pivot_attaches_edge_and_socks_reaches_target_on_windows() {
             return Err(format!("ssh-attached edge missing from topology: {topology}"));
         }
 
+        // The SSH pivot registers the edge but does not implicitly select
+        // it for edge-scoped commands. Enter it explicitly before SOCKS.
+        send_request(
+            &mut hub_stdin,
+            json!({"v":1,"id":"e1","type":"request","cmd":"enter","args":{"edge": node_number}}),
+        )
+        .await?;
+        let entered = within(read_result(&mut reader, "e1")).await?;
+        if entered["ok"] != true {
+            return Err(format!("enter ssh-attached edge failed: {entered}"));
+        }
+
         send_request(
             &mut hub_stdin,
             json!({"v":1,"id":"s1","type":"request","cmd":"proxy socks","args":{"listen": socks_addr}}),
