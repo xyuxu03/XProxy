@@ -16,8 +16,6 @@
 
 XProxy 是一个用 Rust 编写的多级代理工具。hub 是控制节点，edge 逐级接入形成树形拓扑。操作者通过 hub 的交互控制台或 JSONL 控制面，经任意在线 edge 建立 SOCKS5、端口转发、文件传输、命令执行和 SSH 隧道。
 
-每一跳独立进行 Noise 握手，业务流与 RPC 通过 yamux 复用。Linux 发布为静态 musl 二进制，Windows 发布为静态 CRT 的 PE，均不依赖 OpenSSL。
-
 ## 特性
 
 - 树形多跳拓扑与稳定节点编号
