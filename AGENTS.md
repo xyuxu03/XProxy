@@ -72,6 +72,16 @@ counts and no meaningful RSS growth. A fair legacy/Go performance comparison is
 still being evaluated; soak is a completion gate, but performance comparison is
 not yet complete.
 
+The SSH pivot uses the system OpenSSH client on every platform; on Windows that
+means `ssh.exe` must be on PATH (the OpenSSH Client optional feature). The
+windows-core CI job installs the OpenSSH Server capability and runs
+`cargo test --test ssh_pivot_windows`, a real smoke that tunnels through a
+per-run `sshd.exe` (publickey-only, StrictModes, a pinned `PermitOpen`) and
+asserts the ssh process tree dies with the pivot transport. Outside CI that
+smoke only runs with `XPROXY_WINDOWS_SSH_SMOKE=1`. The smoke's Windows behavior
+is verified only by the windows-latest pipeline; nothing here claims it passes
+until that CI is green.
+
 ### Current performance snapshot
 
 The data pump uses 64 KiB buffers to balance syscall overhead against yamux

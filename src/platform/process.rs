@@ -48,18 +48,14 @@ pub const REAP_BOUND: Duration = Duration::from_secs(1);
 /// Build the platform shell command that runs `snippet` once, with
 /// stderr merged into stdout.
 ///
-/// This is the only sanctioned way to build an `exec` command: the
-/// Unix variant also puts the future child into its own process group
-/// (the group the whole-tree kill targets).
+/// This is the only sanctioned way to build an `exec` command; the
+/// tree-scoping (own process group on Unix, Job Object on Windows) is
+/// applied by [`Child::spawn`] itself, so it holds for every scoped
+/// child — shells and direct processes alike.
 #[cfg(unix)]
 pub fn shell_command(snippet: &str) -> process::Command {
-    use std::os::unix::process::CommandExt as _;
-
     let mut command = process::Command::new("/bin/sh");
     command.arg("-c").arg(format!("{snippet} 2>&1"));
-    // Own process group: the exec session must die as a whole without
-    // any chance of signalling the hub/edge process itself.
-    command.as_std_mut().process_group(0);
     command
 }
 
@@ -297,8 +293,11 @@ impl Child {
     /// Spawn `command` as a tree-scoped child, attaching whatever the
     /// platform needs for whole-tree termination.
     ///
-    /// * Unix: the process group is configured by [`shell_command`]
-    ///   before the spawn; no post-spawn step exists to race.
+    /// * Unix: the child is put into its own process group (group id =
+    ///   child pid) before the spawn, for every scoped command — shells
+    ///   built by [`shell_command`] and direct processes (the SSH pivot)
+    ///   alike. No post-spawn step exists to race, and no un-grouped
+    ///   spawn can escape the tree-kill discipline.
     /// * Windows: the job is created first (so a job failure never
     ///   leaves a child behind), the child is spawned suspended, joined
     ///   into the job, and only then resumed. The suspended child has
@@ -309,6 +308,12 @@ impl Child {
     pub fn spawn(mut command: process::Command) -> io::Result<Self> {
         #[cfg(unix)]
         {
+            use std::os::unix::process::CommandExt as _;
+
+            // Own process group: the scoped child dies as a whole
+            // without any chance of signalling the hub/edge process
+            // itself.
+            command.as_std_mut().process_group(0);
             let inner = command.spawn()?;
             let pgid = inner.id().map(|pid| pid as i32);
             Ok(Self { inner, pgid })
@@ -395,18 +400,12 @@ impl Child {
     /// The tree kill is delivered synchronously before any wait, so even
     /// a reap that outlives `bound` leaves nothing running: only the
     /// runtime's orphan reaping may be left to finish (logged, never an
-    /// unbounded wait).
+    /// unbounded wait). The kill scope is released at the end, making a
+    /// later [`Drop`] a no-op (guard against PID/PGID reuse).
     pub async fn kill_and_reap(&mut self, bound: Duration, why: &str) {
         self.kill_tree(why);
         match tokio::time::timeout(bound, self.inner.wait()).await {
-            Ok(Ok(_status)) => {
-                // Release the job (it terminates any straggler that
-                // appeared later); the direct kill already ran.
-                #[cfg(windows)]
-                if let Some(job) = self.job.take() {
-                    job.close_terminated();
-                }
-            }
+            Ok(Ok(_status)) => {}
             Ok(Err(error)) => {
                 tracing::warn!(%error, why, "reap failed after tree kill");
             }
@@ -418,6 +417,7 @@ impl Child {
                 );
             }
         }
+        self.release_scope();
     }
 
     /// Deliver the tree kill for the current cancellation path.
@@ -445,7 +445,10 @@ impl Child {
                     }
                 }
                 None => {
-                    tracing::warn!(why, "tree kill skipped: the child id was never captured");
+                    tracing::debug!(
+                        why,
+                        "kill scope already released (explicit path completed); nothing to signal"
+                    );
                 }
             }
         }
@@ -479,11 +482,12 @@ impl Child {
     }
 
     /// Sweep leftover tree members after a natural exit, so a backgrounded
-    /// process cannot outlive the session on either platform.
+    /// process cannot outlive the session on either platform — and
+    /// release the kill scope (a later [`Drop`] is then a no-op).
     fn sweep(&mut self) {
         #[cfg(unix)]
         {
-            if let Some(pgid) = self.pgid {
+            if let Some(pgid) = self.pgid.take() {
                 // SAFETY: non-blocking group probe-kill on a group we own.
                 let result = unsafe { libc::kill(-pgid, libc::SIGKILL) };
                 if result != 0 {
@@ -505,6 +509,66 @@ impl Child {
         #[cfg(not(any(unix, windows)))]
         {
             let _ = ();
+        }
+    }
+
+    /// Release the kill scope after an explicit path delivered its kill
+    /// (or confirmed natural death): the captured ids/handle are taken
+    /// so a later [`Drop`] is a no-op — which is also the reuse
+    /// protection. A reaped tree's group id could otherwise be recycled
+    /// by a future unrelated process-group leader, and dispatching
+    /// signals to captured-but-stale ids could hit it.
+    fn release_scope(&mut self) {
+        #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+        #[cfg(windows)]
+        {
+            if let Some(job) = self.job.take() {
+                job.close_terminated();
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = ();
+        }
+    }
+}
+
+impl Drop for Child {
+    /// Losing supervision must not leak a live tree: any drop without a
+    /// prior explicit path (`wait`/`kill_and_reap`) synchronously kills
+    /// the whole tree here. Explicit paths released the scope first, so
+    /// this is a no-op after them — and only signals freshly captured,
+    /// still-owned ids, never recycled ones.
+    ///
+    /// The synchronous kill is non-blocking on both platforms (signal
+    /// dispatch / `TerminateJobObject`); reaping a member killed here is
+    /// left to the OS/runtime, which is acceptable precisely because
+    /// the alternative (no kill on drop) leaks running processes.
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            if let Some(pgid) = self.pgid.take() {
+                // SAFETY: kill(2) is non-blocking and async-signal-safe.
+                let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                // SAFETY: see above. Defensive direct signal: the shell
+                // dies even if the group id would not match.
+                let _ = unsafe { libc::kill(pgid, libc::SIGKILL) };
+            }
+        }
+        #[cfg(windows)]
+        {
+            if let Some(job) = self.job.take() {
+                let _ = job.terminate();
+                // Dropping the handle closes the job: KILL_ON_JOB_CLOSE
+                // terminates any straggler that appeared in between.
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = self.inner.start_kill();
         }
     }
 }
@@ -557,6 +621,10 @@ mod tests {
             assert!(
                 status.success(),
                 "round {round}: the command itself failed: {status}"
+            );
+            assert!(
+                child.job.is_none(),
+                "round {round}: wait released the job, so the drop guard is unarmed"
             );
         }
     }
@@ -614,6 +682,74 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        assert!(
+            child.pgid.is_none(),
+            "the explicit path released the kill scope: no signal can hit a recycled group id"
+        );
+    }
+
+    /// Unix: an unexpectedly dropped [`Child`] must not leak its tree —
+    /// the drop guard synchronously kills the whole process group. This
+    /// is the safety net behind the ssh pivot: losing supervision (link
+    /// teardown drops the transport that owns the child) tears the
+    /// tunnel process down with it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_a_child_kills_the_whole_process_group() {
+        use std::time::Instant;
+        use tokio::io::AsyncBufReadExt as _;
+
+        let mut child = spawn("sh -c 'echo ready; sleep 300' & sleep 300");
+        let pgid = child.id().expect("shell pid") as i32;
+
+        // Readiness first: the tree exists before the drop claims it.
+        let stdout = child.take_stdout().expect("piped stdout");
+        let mut reader = tokio::io::BufReader::new(stdout);
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
+            .await
+            .expect("stdout read must not hang")
+            .expect("stdout alive");
+        assert_eq!(line.trim_end(), "ready");
+        // SAFETY: harmless probe on a group we own.
+        assert!(
+            unsafe { libc::kill(-pgid, 0) } == 0,
+            "the group must hold the spawned tree before the drop"
+        );
+
+        drop(child);
+
+        // No explicit path ran: the drop guard had to do the whole job.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            // SAFETY: harmless probe on a group we own.
+            if unsafe { libc::kill(-pgid, 0) } != 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the dropped tree survived the drop guard"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Unix: natural completion releases the kill scope, so a later drop
+    /// is a no-op (and can never signal a recycled group id).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn natural_wait_releases_the_drop_guard() {
+        let mut child = spawn("exit 0");
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("fast child settles")
+            .expect("wait alive");
+        assert!(status.success());
+        assert!(
+            child.pgid.is_none(),
+            "wait+sweep must disarm the drop guard"
+        );
+        drop(child);
     }
 
     /// Windows: the job must scope every spawned member (inner cmd plus

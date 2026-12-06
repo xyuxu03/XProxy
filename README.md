@@ -232,7 +232,7 @@ nginx/Caddy/Cloudflare、path、SNI、证书链与长连接超时见
 | `label [--clear \| <label>]` | 查看、设置或清空标签。 |
 | `bind <port>` | 在 hub 上增加一个供 edge 接入的监听端口。 |
 | `dial <ip> <port>` | 从 hub 拨号接入一个 edge 监听地址。 |
-| `ssh <user@host:port> <dport> key:<path>` | 通过系统 `ssh -W` 建立 SSH 隧道。 |
+| `ssh <user@host:port> <dport> key:<path>` | 通过系统 `ssh -W` 建立 SSH 隧道（Windows 需系统 OpenSSH 客户端，`ssh.exe` 在 PATH）。 |
 | `exec <command...>` | 在所选上下文执行命令并返回输出/退出状态。 |
 | `file push <local> <remote>` | 推送文件到所选上下文。 |
 | `file pull <remote> <local>` | 从所选上下文拉取文件。 |

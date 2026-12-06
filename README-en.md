@@ -244,7 +244,7 @@ timeouts.
 | `label [--clear \| <label>]` | Show, set, or clear the label. |
 | `bind <port>` | Add a hub listener for incoming edges. |
 | `dial <ip> <port>` | Dial an edge listener from the hub. |
-| `ssh <user@host:port> <dport> key:<path>` | Create an SSH `-W` tunnel through the selected context. |
+| `ssh <user@host:port> <dport> key:<path>` | Create an SSH `-W` tunnel through the selected context (Windows needs the system OpenSSH client with `ssh.exe` on PATH). |
 | `exec <command...>` | Run a command on the selected context and return its output/status. |
 | `file push <local> <remote>` | Push a file to the selected context. |
 | `file pull <remote> <local>` | Pull a file from the selected context. |
