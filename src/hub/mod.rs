@@ -50,8 +50,8 @@ pub struct HubConfig {
     pub connect: Option<String>,
     /// Shared password for per-hop Noise authentication.
     pub passwd: Option<String>,
-    /// Transport selection for every link. TCP by default; WS/WSS are wired
-    /// through the same code path and are not yet exposed on the CLI.
+    /// Transport selection for every link. TCP by default; WS/WSS and the
+    /// connection tunables are wired through the same code path.
     #[clap(skip)]
     pub transport: LinkConfig,
 }
@@ -65,6 +65,14 @@ const RECONNECT_POLICY: fn(Duration) -> RetryPolicy = |max_backoff| RetryPolicy 
     jitter: 0.0,
     max_attempts: None,
 };
+
+/// Effective reconnect policy: an explicit CLI/library policy wins; otherwise
+/// preserve the historical hub fallback (10s ceiling).
+fn retry_policy_for(cfg: &LinkConfig) -> RetryPolicy {
+    cfg.retry
+        .clone()
+        .unwrap_or_else(|| RECONNECT_POLICY(Duration::from_secs(10)))
+}
 
 /// Driver config with Noise framing consistent with the transport mode: TCP
 /// links carry the u16 length prefix, WS/WSS links are message-framed.
@@ -238,7 +246,7 @@ async fn start_runtime(cfg: HubConfig) -> Result<Arc<HubRuntime>, i32> {
         spawn_supervised_dial(
             transport,
             connect,
-            RECONNECT_POLICY(Duration::from_secs(10)),
+            retry_policy_for(&cfg.transport),
             driver,
             "hub",
         );
@@ -352,5 +360,36 @@ mod credential_gate_tests {
             crate::core::exit::TRANSPORT,
             "a valid password flows through the gate to the listener stage unchanged"
         );
+    }
+}
+
+#[cfg(test)]
+mod retry_policy_tests {
+    use super::*;
+
+    #[test]
+    fn default_policy_keeps_hub_fallback() {
+        let policy = retry_policy_for(&LinkConfig::default());
+        assert_eq!(policy.initial, Duration::from_millis(500));
+        assert_eq!(policy.max, Duration::from_secs(10));
+        assert_eq!(policy.factor, 2.0);
+        assert_eq!(policy.jitter, 0.0);
+        assert_eq!(policy.max_attempts, None);
+    }
+
+    #[test]
+    fn explicit_policy_wins() {
+        let explicit = RetryPolicy {
+            initial: Duration::from_secs(2),
+            max: Duration::from_secs(3),
+            factor: 3.0,
+            jitter: 0.5,
+            max_attempts: Some(4),
+        };
+        let cfg = LinkConfig {
+            retry: Some(explicit.clone()),
+            ..LinkConfig::default()
+        };
+        assert_eq!(retry_policy_for(&cfg), explicit);
     }
 }

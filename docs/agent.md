@@ -295,6 +295,10 @@ rustls/ring and exposes these flags on both `hub` and `edge`:
 | `--transport wss` | WebSocket over TLS. |
 | `--proxy URL` | Outbound dialing only: HTTP CONNECT (`http://`, `https://`) or SOCKS5 (`socks5://`, `socks5h://`), optional userinfo. |
 | `--decoy-backend URL` | WS/WSS listener only: reverse-proxy non-Upgrade requests to a plain `http://host[:port]` backend. |
+| `--keepalive DURATION` | TCP keepalive interval; omitted 30s, `0s` disables. |
+| `--retry-min DURATION` | Reconnect backoff floor; connect-only; default 500ms. |
+| `--retry-max DURATION` | Reconnect backoff ceiling; connect-only; default hub 10s / edge 5s. |
+| `--retry-count N` | Reconnect attempt cap; connect-only; 0 = unlimited, N>=1 = Some(N). |
 | `--tls-cert PEM` / `--tls-key PEM` | WSS listener certificate chain and private key; both required together. |
 | `--tls-ca PEM` | Extra CA bundle(s) for WSS dials; repeatable. |
 | `--tls-fingerprint SHA-256` | Pin the WSS server leaf certificate by 64-hex SHA-256 fingerprint. |
@@ -319,9 +323,17 @@ heads at 16 KiB, hop-by-hop headers are filtered, and backend failures map to
 502/504 (oversized/unsupported requests to 413/417). Slow backend exchanges use
 the listener accept-concurrency budget without blocking established WebSockets.
 
-Current fixed defaults are TCP keepalive 30s and wire application ping 30s;
-reconnect backoff is 500ms initial / 2x / no jitter / unlimited (hub cap 10s,
-edge cap 5s). There are no keepalive/reconnect CLI flags yet.
+`--keepalive` omitted keeps the TCP keepalive at 30s; `0s` stores `None`
+(disabled), and any other duration overrides `LinkConfig.keepalive`. The wire
+application ping remains fixed at 30s.
+
+`--retry-min`/`--retry-max`/`--retry-count` are connect-only: any of them with a
+listener-only/connect-less invocation exits `2`. With no retry flag,
+`LinkConfig.retry = None` and the runtime keeps the legacy role policy: hub 10s
+/ edge 5s ceiling, 500ms initial, factor 2, no jitter, unlimited. Any retry flag
+constructs a `RetryPolicy`: unspecified values use those role defaults; min/max
+must be >0 and max>=min; `--retry-count 0` means unlimited and N>=1 stores
+`Some(N)`. The supervisor algorithm is unchanged.
 
 ```bash
 # WSS listener
@@ -335,6 +347,10 @@ xproxy edge --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
 # Hub dialing out through an HTTP CONNECT proxy
 xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
   --proxy http://user:pass@proxy.example:3128
+
+# Tune keepalive and reconnect policy (connect-only)
+xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
+  --keepalive 45s --retry-min 250ms --retry-max 8s --retry-count 5
 
 # WS listener with a real HTTP decoy backend
 xproxy edge --listen 127.0.0.1:9999 --passwd 'ChangeMe!' \

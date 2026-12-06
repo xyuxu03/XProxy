@@ -152,6 +152,15 @@ JSONL 或退出码，默认行为保持不变。
 - `--decoy-backend URL`：WS/WSS 监听端对非 Upgrade HTTP 请求的真实后端，
   仅接受 `http://host[:port]`（无 path/query/fragment/userinfo）。未设置时
   继续使用原有静态诱饵页；该 flag 不改变 WebSocket、Noise 或控制面协议。
+- `--keepalive DURATION`：listen/connect 均可用的 TCP keepalive 间隔。未设置
+  时保持 30s；`0s` 写入 `None` 禁用；其它值写入 `LinkConfig.keepalive`。
+  应用层 wire ping 仍固定 30s。
+- `--retry-min`、`--retry-max`、`--retry-count`：仅 connect 模式可用；未设置
+  任何 retry flag 时 `LinkConfig.retry = None`，运行时保持旧角色策略
+  （hub 10s / edge 5s 上限、500ms initial、factor 2、无 jitter、无限次数）。
+  设置任一 flag 时构造 `RetryPolicy`：未指定项沿用角色默认值，min/max 必须
+  >0 且 max>=min，count 0 表示无限、N>=1 为 `Some(N)`；Supervisor 算法与
+  `XT::supervisor` 公共行为不变。
 
 部署与运维说明见 [`deploy-wss.md`](deploy-wss.md) 和
 [`transport.md`](transport.md)。

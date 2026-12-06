@@ -46,6 +46,10 @@ TCP -> [TLS/WSS] -> Noise 帧 -> yamux -> streams
 | `--transport tcp\|ws\|wss` | 选择底层传输，默认 `tcp`。 |
 | `--proxy URL` | 仅用于 `--connect` 拨号的上游 HTTP CONNECT / SOCKS5 代理。 |
 | `--decoy-backend URL` | WS/WSS 监听端对非 Upgrade 请求使用的真实 HTTP 后端。 |
+| `--keepalive DURATION` | TCP keepalive 间隔；未传 30s，`0s` 禁用；listen/connect 均可用。 |
+| `--retry-min DURATION` | 重连退避下限；仅 connect；未传 500ms。 |
+| `--retry-max DURATION` | 重连退避上限；仅 connect；未传 hub 10s / edge 5s。 |
+| `--retry-count N` | 重连次数上限；仅 connect；0 无限，N>=1 为 `Some(N)`。 |
 | `--tls-cert` / `--tls-key` | WSS 监听端证书链与私钥，必须成对提供。 |
 | `--tls-ca` | WSS 拨号端额外信任的 CA bundle，可重复。 |
 | `--tls-fingerprint` | WSS 拨号端固定服务端叶证书 SHA-256 指纹。 |
@@ -106,15 +110,35 @@ xproxy edge --listen 127.0.0.1:9999 --passwd 'ChangeMe!' \
 
 ## 4. 保活、超时与重连
 
-以下是当前运行时的固定默认值，**CLI 尚未提供 keepalive/reconnect 调参
-flags**：
+### 4.1 keepalive
 
-- TCP keepalive：默认 **30s**；TCP_NODELAY 始终开启。
-- 应用层 liveness ping：每 **30s** 一次（wire 控制面）。
+- `--keepalive` 未传：保持当前默认 **30s**（`LinkConfig.keepalive =
+  Some(30s)`）。
+- `--keepalive 0s`：写入 `None`，禁用 TCP keepalive。
+- 其它值：写入 `LinkConfig.keepalive`，单位沿用 `parse_duration` 的
+  `s`/`ms`/`m`/`h`。
+- listen-only 与 connect 模式都可用。
+- TCP_NODELAY 始终开启；应用层 liveness ping 固定 **30s**，不受
+  `--keepalive` 影响。
+
+### 4.2 retry
+
+- `--retry-min`、`--retry-max`、`--retry-count` 仅 connect 模式可用；
+  listen-only 或没有 `--connect` 时传任一 flag 都是用法错误（退出码 `2`）。
+- **未传任何 retry flag**：`LinkConfig.retry = None`；运行时使用角色旧默认：
+  - initial **500ms**，factor **2.0**，jitter **0.0**，无限次数；
+  - hub 主动拨号上限 **10s**；
+  - edge 主动拨号上限 **5s**。
+- **只要传了任一 retry flag**：构造 `RetryPolicy`，未指定项使用上述角色
+  默认值。
+  - `--retry-min` / `--retry-max` 必须 **> 0**，且 `max >= min`；
+  - `--retry-count 0` 表示无限（`max_attempts = None`）；
+  - `--retry-count N`（N>=1）写入 `Some(N)`。
+- `Supervisor` 的算法、事件和 `XT::supervisor` 公共行为不变。
+
+### 4.3 固定超时
+
 - 拨号连接超时：默认 **10s**；WS/WSS 握手预算默认 **10s**。
-- 重连退避：首次 **500ms**，之后 **2x**；无 jitter；无限次数。
-  - hub 主动拨号的退避上限为 **10s**；
-  - edge 主动拨号的退避上限为 **5s**。
 - 链路断开后剪枝 edge 子树并触发拓扑重同步；应用层在途流不会透明迁移。
 
 不要在前置反代/云代理上把空闲超时设置得短于应用层 **30s** ping；具体部署见
@@ -137,6 +161,7 @@ flags**：
 xproxy edge --listen 0.0.0.0:9999 --passwd 'ChangeMe!'
 xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
   --proxy http://user:pass@proxy.example:3128 \
+  --keepalive 45s --retry-min 250ms --retry-max 8s --retry-count 5 \
   --wait 1 --edge 1 --socks 11080 --stay
 
 # WS + 真实 decoy backend（前置反代终止 TLS 时常用）

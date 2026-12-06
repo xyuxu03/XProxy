@@ -89,9 +89,11 @@ xproxy edge --connect 10.0.0.5:9999 --passwd 'ChangeMe!'
 
 ```text
 xproxy hub  [--listen host:port | --connect host:port] --passwd string \
-  [--proxy URL] [--decoy-backend URL] [控制参数]
+  [--proxy URL] [--decoy-backend URL] [--keepalive DURATION] \
+  [--retry-min DURATION] [--retry-max DURATION] [--retry-count N] [控制参数]
 xproxy edge (--listen host:port | --connect host:port) --passwd string \
-  [--proxy URL] [--decoy-backend URL]
+  [--proxy URL] [--decoy-backend URL] [--keepalive DURATION] \
+  [--retry-min DURATION] [--retry-max DURATION] [--retry-count N]
 xproxy ctl port-reuse start|stop --rhost host --rport port [--lport port] [--json]
 xproxy version
 ```
@@ -112,6 +114,10 @@ xproxy version
 | `--connect host:port` | 连接 edge 监听地址。 |
 | `--proxy URL` | 仅用于 `--connect` 出站拨号的 HTTP CONNECT / SOCKS5 代理；支持 `http://`、`https://`、`socks5://`、`socks5h://` 和 userinfo。 |
 | `--decoy-backend URL` | WS/WSS 监听端对非 Upgrade HTTP 请求反代的真实后端；需要 `--listen` 和 `--transport ws\|wss`。 |
+| `--keepalive DURATION` | TCP keepalive 间隔；未传 30s，`0s` 禁用；监听和拨号均可用。 |
+| `--retry-min DURATION` | 重连退避下限；仅 connect；未传 500ms。 |
+| `--retry-max DURATION` | 重连退避上限；仅 connect；未传 hub 10s / edge 5s。 |
+| `--retry-count N` | 重连次数上限；仅 connect；0 无限，N>=1 为 Some(N)。 |
 | `--passwd string` | 设置每跳 Noise 认证密码。 |
 | `-c, --command commands` | 执行以 `;` 或换行分隔的批量命令。 |
 | `--script file` | 从文件读取批量命令。 |
@@ -139,6 +145,10 @@ edge。长隧道（`proxy socks`、
 | `--connect host:port` | 连接 hub 监听地址。 |
 | `--proxy URL` | 仅用于 `--connect` 出站拨号的 HTTP CONNECT / SOCKS5 代理；支持 `http://`、`https://`、`socks5://`、`socks5h://` 和 userinfo。 |
 | `--decoy-backend URL` | WS/WSS 监听端对非 Upgrade HTTP 请求反代的真实后端；需要 `--listen` 和 `--transport ws\|wss`。 |
+| `--keepalive DURATION` | TCP keepalive 间隔；未传 30s，`0s` 禁用；监听和拨号均可用。 |
+| `--retry-min DURATION` | 重连退避下限；仅 connect；未传 500ms。 |
+| `--retry-max DURATION` | 重连退避上限；仅 connect；未传 hub 10s / edge 5s。 |
+| `--retry-count N` | 重连次数上限；仅 connect；0 无限，N>=1 为 Some(N)。 |
 | `--passwd string` | 设置每跳 Noise 认证密码。 |
 
 ### 传输与 WSS
@@ -150,6 +160,10 @@ hub 与 edge 都支持 `--transport tcp|ws|wss`，默认 `tcp`。WSS 使用 rust
 | `--transport wss` | WebSocket over TLS。 |
 | `--proxy URL` | 仅用于 `--connect` 出站拨号：`http://`/`https://`（HTTP CONNECT）或 `socks5://`/`socks5h://`，支持 userinfo。 |
 | `--decoy-backend URL` | 仅 WS/WSS 监听端：非 Upgrade 请求反代到 `http://host[:port]` 真实后端；未设置时保持静态诱饵页。 |
+| `--keepalive DURATION` | TCP keepalive 间隔；未传 30s，`0s` 禁用。 |
+| `--retry-min DURATION` | 重连退避下限；仅 connect；未传 500ms。 |
+| `--retry-max DURATION` | 重连退避上限；仅 connect；未传 hub 10s / edge 5s。 |
+| `--retry-count N` | 重连次数上限；仅 connect；0 无限，N>=1 为 Some(N)。 |
 | `--tls-cert PEM` / `--tls-key PEM` | WSS 监听端证书链与私钥，必须成对提供。 |
 | `--tls-ca PEM` | WSS 拨号端额外信任的 CA bundle，可重复。 |
 | `--tls-fingerprint SHA-256` | WSS 拨号端固定服务端证书指纹（64 位十六进制）。 |
@@ -170,14 +184,24 @@ userinfo 或 `https` 后端。普通 HTTP 请求会转发 method/path/query/body
 hop-by-hop headers；后端失败返回 502/504，超限/不支持返回 413/417。慢后端
 使用 listener 的 accept 并发预算，不会阻塞已建立的 WebSocket。
 
-当前固定运行时默认值：TCP keepalive 30s；wire 应用层 ping 30s；重连首次
-500ms、2x、无 jitter、无限次数（hub 退避上限 10s，edge 上限 5s）。CLI
-尚未提供 keepalive/reconnect 调参 flags。
+`--keepalive` 未传时保持 TCP keepalive 30s；`0s` 为 `None` 禁用，其它值
+写入 `LinkConfig.keepalive`。wire 应用层 ping 仍固定 30s。
+
+`--retry-min`/`--retry-max`/`--retry-count` 仅 connect 模式可用；listen-only
+传任一 retry flag 以退出码 `2` 拒绝。未传任何 retry flag 时
+`LinkConfig.retry = None`，运行时继续使用 hub 10s / edge 5s 上限、500ms
+initial、factor 2、无 jitter、无限次数。只要设置任一 retry flag，就构造
+`RetryPolicy`：未指定项使用上述角色默认值；min/max 必须 >0 且 max>=min；
+`--retry-count 0` 表示无限，N>=1 写入 `Some(N)`。Supervisor 算法不变。
 
 ```bash
 # hub 通过 HTTP CONNECT 出站
 xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
   --proxy http://user:pass@proxy.example:3128
+
+# 调整 keepalive 与重连策略（connect-only）
+xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
+  --keepalive 45s --retry-min 250ms --retry-max 8s --retry-count 5
 
 # WS listener 反代到真实 HTTP 后端
 xproxy edge --listen 127.0.0.1:9999 --passwd 'ChangeMe!' \

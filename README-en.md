@@ -94,9 +94,11 @@ xproxy edge --connect 10.0.0.5:9999 --passwd 'ChangeMe!'
 
 ```text
 xproxy hub  [--listen host:port | --connect host:port] --passwd string \
-  [--proxy URL] [--decoy-backend URL] [control flags]
+  [--proxy URL] [--decoy-backend URL] [--keepalive DURATION] \
+  [--retry-min DURATION] [--retry-max DURATION] [--retry-count N] [control flags]
 xproxy edge (--listen host:port | --connect host:port) --passwd string \
-  [--proxy URL] [--decoy-backend URL]
+  [--proxy URL] [--decoy-backend URL] [--keepalive DURATION] \
+  [--retry-min DURATION] [--retry-max DURATION] [--retry-count N]
 xproxy ctl port-reuse start|stop --rhost host --rport port [--lport port] [--json]
 xproxy version
 ```
@@ -117,6 +119,10 @@ xproxy version
 | `--connect host:port` | Connect to an edge listener. |
 | `--proxy URL` | Outbound HTTP CONNECT / SOCKS5 proxy for `--connect` dials only; supports `http://`, `https://`, `socks5://`, `socks5h://`, and userinfo. |
 | `--decoy-backend URL` | Real backend for non-Upgrade HTTP requests on a WS/WSS listener; requires `--listen` and `--transport ws\|wss`. |
+| `--keepalive DURATION` | TCP keepalive interval; omitted 30s, `0s` disables; listeners and dials. |
+| `--retry-min DURATION` | Reconnect backoff floor; connect-only; default 500ms. |
+| `--retry-max DURATION` | Reconnect backoff ceiling; connect-only; default hub 10s / edge 5s. |
+| `--retry-count N` | Reconnect attempt cap; connect-only; 0 = unlimited, N>=1 = Some(N). |
 | `--passwd string` | Set the per-hop Noise authentication password. |
 | `-c, --command commands` | Execute commands separated by `;` or newlines. |
 | `--script file` | Read batch commands from a file. |
@@ -144,6 +150,10 @@ Long-lived tunnels (`proxy socks`, `forward local`, `forward remote`, `bind`,
 | `--connect host:port` | Connect to a hub listener. |
 | `--proxy URL` | Outbound HTTP CONNECT / SOCKS5 proxy for `--connect` dials only; supports `http://`, `https://`, `socks5://`, `socks5h://`, and userinfo. |
 | `--decoy-backend URL` | Real backend for non-Upgrade HTTP requests on a WS/WSS listener; requires `--listen` and `--transport ws\|wss`. |
+| `--keepalive DURATION` | TCP keepalive interval; omitted 30s, `0s` disables; listeners and dials. |
+| `--retry-min DURATION` | Reconnect backoff floor; connect-only; default 500ms. |
+| `--retry-max DURATION` | Reconnect backoff ceiling; connect-only; default hub 10s / edge 5s. |
+| `--retry-count N` | Reconnect attempt cap; connect-only; 0 = unlimited, N>=1 = Some(N). |
 | `--passwd string` | Set the per-hop Noise authentication password. |
 
 ### Transport and WSS
@@ -156,6 +166,10 @@ rustls/ring:
 | `--transport wss` | WebSocket over TLS. |
 | `--proxy URL` | Outbound dialing only: `http://`/`https://` (HTTP CONNECT) or `socks5://`/`socks5h://`, with optional userinfo. |
 | `--decoy-backend URL` | WS/WSS listener only: reverse-proxy non-Upgrade requests to `http://host[:port]`; the static decoy page remains the default. |
+| `--keepalive DURATION` | TCP keepalive interval; omitted 30s, `0s` disables. |
+| `--retry-min DURATION` | Reconnect backoff floor; connect-only; default 500ms. |
+| `--retry-max DURATION` | Reconnect backoff ceiling; connect-only; default hub 10s / edge 5s. |
+| `--retry-count N` | Reconnect attempt cap; connect-only; 0 = unlimited, N>=1 = Some(N). |
 | `--tls-cert PEM` / `--tls-key PEM` | WSS listener certificate chain and private key; both are required together. |
 | `--tls-ca PEM` | Extra CA bundle(s) trusted by WSS dials; repeatable. |
 | `--tls-fingerprint SHA-256` | Pin the WSS server leaf certificate by 64-hex SHA-256 fingerprint. |
@@ -179,14 +193,26 @@ userinfo, or `https` backend). It forwards method/path/query/body, handles
 oversized/unsupported requests to 413/417. A slow backend uses the listener's
 accept-concurrency budget and does not block established WebSockets.
 
-Current fixed runtime defaults: TCP keepalive 30s; wire application ping 30s;
-reconnect backoff 500ms initial, 2x, no jitter, unlimited (hub cap 10s, edge cap
-5s). The CLI does **not** yet expose keepalive/reconnect tuning flags.
+Omitted `--keepalive` keeps TCP keepalive at 30s; `0s` sets it to `None`
+(disabled), and any other value goes into `LinkConfig.keepalive`. The wire
+application ping remains fixed at 30s.
+
+`--retry-min`/`--retry-max`/`--retry-count` are connect-only; listener-only use
+of any retry flag exits `2`. With no retry flag, `LinkConfig.retry = None` and
+the runtime keeps the legacy role policy: hub 10s / edge 5s ceiling, 500ms
+initial, factor 2, no jitter, unlimited. Any retry flag constructs a
+`RetryPolicy`: unspecified values use those role defaults; min/max must be >0
+with max>=min; `--retry-count 0` means unlimited and N>=1 stores `Some(N)`. The
+supervisor algorithm is unchanged.
 
 ```bash
 # Hub dialing out through an HTTP CONNECT proxy
 xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
   --proxy http://user:pass@proxy.example:3128
+
+# Tune keepalive and reconnect policy (connect-only)
+xproxy hub --connect 127.0.0.1:9999 --passwd 'ChangeMe!' \
+  --keepalive 45s --retry-min 250ms --retry-max 8s --retry-count 5
 
 # WS listener with a real HTTP decoy backend
 xproxy edge --listen 127.0.0.1:9999 --passwd 'ChangeMe!' \

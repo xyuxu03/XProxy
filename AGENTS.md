@@ -121,9 +121,11 @@ The control plane reaches the runtime through `xproxy::control::Backend`.
 
 ```text
 xproxy hub  [--listen host:port | --connect host:port] --passwd string \
-  [--proxy URL] [--decoy-backend URL] [control flags]
+  [--proxy URL] [--decoy-backend URL] [--keepalive DURATION] \
+  [--retry-min DURATION] [--retry-max DURATION] [--retry-count N] [control flags]
 xproxy edge (--listen host:port | --connect host:port) --passwd string \
-  [--proxy URL] [--decoy-backend URL]
+  [--proxy URL] [--decoy-backend URL] [--keepalive DURATION] \
+  [--retry-min DURATION] [--retry-max DURATION] [--retry-count N]
 xproxy ctl port-reuse start|stop --rhost host --rport port [--lport port] [--json]
 xproxy version
 ```
@@ -135,7 +137,8 @@ xproxy version
 - Hub control flags: `-c/--command`, `--script`, `--json`, `--stay`,
   `--no-banner`, `--wait`, `--wait-timeout`, `--edge`, `--socks`,
   `--forward-local`, `--forward-remote`, `--transport`, `--proxy`,
-  `--decoy-backend`, and `--tls-*`.
+  `--decoy-backend`, `--keepalive`, `--retry-min`, `--retry-max`,
+  `--retry-count`, and `--tls-*`.
 - `--listen`/`--connect` are mutually exclusive; so are `-c`/`--script`.
 - `--proxy URL` is connect-only: it configures an outbound HTTP CONNECT
   (`http://`, `https://`) or SOCKS5 (`socks5://`, `socks5h://`) proxy for
@@ -149,6 +152,16 @@ xproxy version
   bracketed). Without it the default static decoy page is unchanged. The
   backend sees normal HTTP method/path/query/body, with a 1 MiB body cap,
   16 KiB heads, hop-by-hop filtering, and bounded 502/504/413/417 responses.
+- `--keepalive DURATION` applies to listeners and dials. Omitted keeps the
+  existing 30s TCP keepalive; `0s` disables keepalive; any other value is
+  stored in `LinkConfig.keepalive`.
+- `--retry-min DURATION`, `--retry-max DURATION` and `--retry-count N` are
+  connect-only; listener-only or connect-less use is exit 2. No retry flag
+  leaves `LinkConfig.retry = None`, preserving the runtime's role defaults
+  (hub 10s / edge 5s ceiling, 500ms initial, factor 2, no jitter, unlimited).
+  Any retry flag constructs an explicit policy: unspecified values use those
+  role defaults, min/max must be > 0 with max >= min, `--retry-count 0` means
+  unlimited, and N >= 1 means `Some(N)`. The supervisor algorithm is unchanged.
 - `--socks`, `--forward-local` and `--forward-remote` require `--edge` (the
   selected online edge; hub and edge are roles, the number is a topology
   selection).
@@ -166,6 +179,10 @@ WSS uses rustls/ring:
 |---|---|
 | `--proxy URL` | Outbound HTTP CONNECT / SOCKS5 proxy for `--connect` dials; connect-only. |
 | `--decoy-backend URL` | Listener-only real HTTP backend for non-Upgrade WS/WSS requests; requires `--listen` + `ws`/`wss`. |
+| `--keepalive DURATION` | TCP keepalive interval; omitted 30s, `0s` disables. |
+| `--retry-min DURATION` | Reconnect backoff floor; connect-only; default 500ms. |
+| `--retry-max DURATION` | Reconnect backoff ceiling; connect-only; default hub 10s / edge 5s. |
+| `--retry-count N` | Reconnect attempt cap; connect-only; 0 = unlimited, N>=1 = Some(N). |
 | `--tls-cert PEM` / `--tls-key PEM` | WSS listener certificate chain and private key; both required together. |
 | `--tls-ca PEM` | Extra CA bundle(s) for WSS dials; repeatable. |
 | `--tls-fingerprint SHA-256` | Pin the WSS server leaf certificate by 64-hex SHA-256 fingerprint. |
@@ -175,10 +192,11 @@ WSS uses rustls/ring:
 TLS flags require `--transport wss`. Listener flags are cert/key; dial flags are
 CA, fingerprint, SNI, or skip-verify. Client-certificate mTLS is not exposed on
 the CLI. `--decoy-backend` keeps the default static page when omitted; its
-backend is plain HTTP only. Current fixed runtime defaults are TCP keepalive
-30s, wire liveness ping 30s, and reconnect backoff 500ms initial / 2x / no
-jitter / unlimited (hub max 10s, edge max 5s); no keepalive/reconnect CLI flags
-exist yet. Deployment examples: [docs/deploy-wss.md](docs/deploy-wss.md).
+backend is plain HTTP only. `--keepalive` changes only the TCP keepalive
+interval; the wire liveness ping remains 30s. The reconnect backoff defaults
+to 500ms initial / 2x / no jitter / unlimited, with hub max 10s and edge max
+5s; the retry flags override that policy without changing the supervisor
+algorithm. Deployment examples: [docs/deploy-wss.md](docs/deploy-wss.md).
 
 ## Control grammar and JSONL
 

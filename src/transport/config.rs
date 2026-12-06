@@ -372,7 +372,9 @@ pub struct LinkConfig {
     pub idle_timeout: Option<Duration>,
     /// Fail a write that cannot complete in time (`None` = off).
     pub write_timeout: Option<Duration>,
-    /// Reconnect policy handed to the supervisor (`None` = no retries).
+    /// Reconnect policy handed to the supervisor. `None` means the runtime or
+    /// caller applies its default policy; it is not a blanket "no retries"
+    /// switch.
     pub retry: Option<RetryPolicy>,
     /// Per-dial timeout (default 10 s).
     pub connect_timeout: Option<Duration>,

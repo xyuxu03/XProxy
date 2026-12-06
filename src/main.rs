@@ -107,6 +107,18 @@ struct HubArgs {
     /// --listen with --transport ws|wss.
     #[arg(long = "decoy-backend", value_name = "URL")]
     decoy_backend: Option<String>,
+    /// TCP keepalive interval; `0s` disables it (default 30s).
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    keepalive: Option<Duration>,
+    /// Reconnect backoff floor for --connect dials (default 500ms).
+    #[arg(long = "retry-min", value_name = "DURATION", value_parser = parse_duration)]
+    retry_min: Option<Duration>,
+    /// Reconnect backoff ceiling for --connect dials (hub 10s, edge 5s).
+    #[arg(long = "retry-max", value_name = "DURATION", value_parser = parse_duration)]
+    retry_max: Option<Duration>,
+    /// Reconnect attempt cap; 0 means unlimited (default).
+    #[arg(long = "retry-count", value_name = "N", value_parser = clap::value_parser!(u32))]
+    retry_count: Option<u32>,
     /// TLS material for WSS links (server cert/key for listeners, client
     /// trust material for dials).
     #[command(flatten)]
@@ -165,6 +177,18 @@ struct EdgeArgs {
     /// --listen with --transport ws|wss.
     #[arg(long = "decoy-backend", value_name = "URL")]
     decoy_backend: Option<String>,
+    /// TCP keepalive interval; `0s` disables it (default 30s).
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    keepalive: Option<Duration>,
+    /// Reconnect backoff floor for --connect dials (default 500ms).
+    #[arg(long = "retry-min", value_name = "DURATION", value_parser = parse_duration)]
+    retry_min: Option<Duration>,
+    /// Reconnect backoff ceiling for --connect dials (hub 10s, edge 5s).
+    #[arg(long = "retry-max", value_name = "DURATION", value_parser = parse_duration)]
+    retry_max: Option<Duration>,
+    /// Reconnect attempt cap; 0 means unlimited (default).
+    #[arg(long = "retry-count", value_name = "N", value_parser = clap::value_parser!(u32))]
+    retry_count: Option<u32>,
     /// TLS material for WSS links (server cert/key for listeners, client
     /// trust material for dials).
     #[command(flatten)]
@@ -220,11 +244,27 @@ async fn run_hub(args: HubArgs) -> i32 {
             return 2;
         }
     };
+    let keepalive = build_keepalive(args.keepalive);
+    let retry = match build_retry_policy(
+        RetryRole::Hub,
+        args.retry_min,
+        args.retry_max,
+        args.retry_count,
+        args.connect.is_some(),
+    ) {
+        Ok(retry) => retry,
+        Err(error) => {
+            eprintln!("[-] {error}");
+            return 2;
+        }
+    };
     let transport = xproxy::transport::LinkConfig {
         mode,
         tls,
         proxy,
         decoy,
+        keepalive,
+        retry,
         ..Default::default()
     };
 
@@ -322,11 +362,27 @@ async fn run_edge(args: EdgeArgs) -> i32 {
             return 2;
         }
     };
+    let keepalive = build_keepalive(args.keepalive);
+    let retry = match build_retry_policy(
+        RetryRole::Edge,
+        args.retry_min,
+        args.retry_max,
+        args.retry_count,
+        args.connect.is_some(),
+    ) {
+        Ok(retry) => retry,
+        Err(error) => {
+            eprintln!("[-] {error}");
+            return 2;
+        }
+    };
     let transport = xproxy::transport::LinkConfig {
         mode,
         tls,
         proxy,
         decoy,
+        keepalive,
+        retry,
         ..Default::default()
     };
 
@@ -514,6 +570,78 @@ fn build_proxy_config(
     xproxy::transport::ProxyConfig::parse(raw)
         .map(Some)
         .map_err(|error| format!("invalid --proxy URL: {error}"))
+}
+
+/// Role-specific reconnect defaults used when no explicit retry policy is
+/// supplied. These match the pre-CLI runtime behavior and must not inherit
+/// `LinkConfig`'s library defaults.
+#[derive(Clone, Copy, Debug)]
+enum RetryRole {
+    Hub,
+    Edge,
+}
+
+impl RetryRole {
+    fn default_max(self) -> Duration {
+        match self {
+            Self::Hub => Duration::from_secs(10),
+            Self::Edge => Duration::from_secs(5),
+        }
+    }
+}
+
+/// `--keepalive` mapping: omitted keeps the existing 30s default, `0s`
+/// disables it, and every other value is passed through.
+fn build_keepalive(value: Option<Duration>) -> Option<Duration> {
+    match value {
+        None => Some(Duration::from_secs(30)),
+        Some(value) if value.is_zero() => None,
+        Some(value) => Some(value),
+    }
+}
+
+/// Build the optional reconnect policy from the CLI flags.
+///
+/// No retry flag means `None`, preserving the runtime's role-specific legacy
+/// fallback. Any retry flag constructs a policy, filling unspecified values
+/// from the role defaults. Retry flags are usage errors without `--connect`.
+fn build_retry_policy(
+    role: RetryRole,
+    retry_min: Option<Duration>,
+    retry_max: Option<Duration>,
+    retry_count: Option<u32>,
+    has_connect: bool,
+) -> Result<Option<xproxy::transport::RetryPolicy>, String> {
+    if retry_min.is_none() && retry_max.is_none() && retry_count.is_none() {
+        return Ok(None);
+    }
+    if !has_connect {
+        return Err(
+            "--retry-min/--retry-max/--retry-count require --connect (they apply to outbound dials only)"
+                .into(),
+        );
+    }
+
+    let initial = retry_min.unwrap_or(Duration::from_millis(500));
+    let max = retry_max.unwrap_or_else(|| role.default_max());
+    if initial.is_zero() {
+        return Err("--retry-min must be greater than 0".into());
+    }
+    if max.is_zero() {
+        return Err("--retry-max must be greater than 0".into());
+    }
+    if max < initial {
+        return Err("--retry-max must be greater than or equal to --retry-min".into());
+    }
+
+    Ok(Some(xproxy::transport::RetryPolicy {
+        initial,
+        max,
+        factor: 2.0,
+        jitter: 0.0,
+        // 0 means unlimited; omitted also means unlimited.
+        max_attempts: retry_count.filter(|count| *count > 0),
+    }))
 }
 
 /// Map the `--decoy-backend` flag onto the transport decoy config.
@@ -942,5 +1070,202 @@ mod tests {
         assert!(!debug.contains("s3cret"), "{debug}");
         assert!(debug.contains("[redacted]"), "{debug}");
         assert!(debug.contains("proxy.local:3128"), "{debug}");
+    }
+
+    #[test]
+    fn tunable_flags_parse_through_cli() {
+        let cli = Cli::try_parse_from([
+            "xproxy",
+            "hub",
+            "--connect",
+            "127.0.0.1:1",
+            "--passwd",
+            "test",
+            "--keepalive",
+            "0s",
+            "--retry-min",
+            "250ms",
+            "--retry-max",
+            "8s",
+            "--retry-count",
+            "5",
+        ])
+        .expect("hub tunables parse");
+        let Cmd::Hub(hub) = cli.cmd else {
+            panic!("expected hub subcommand");
+        };
+        assert_eq!(hub.keepalive, Some(Duration::ZERO));
+        assert_eq!(hub.retry_min, Some(Duration::from_millis(250)));
+        assert_eq!(hub.retry_max, Some(Duration::from_secs(8)));
+        assert_eq!(hub.retry_count, Some(5));
+
+        let cli = Cli::try_parse_from([
+            "xproxy",
+            "edge",
+            "--connect",
+            "127.0.0.1:1",
+            "--passwd",
+            "test",
+            "--keepalive",
+            "45s",
+        ])
+        .expect("edge keepalive parses");
+        let Cmd::Edge(edge) = cli.cmd else {
+            panic!("expected edge subcommand");
+        };
+        assert_eq!(edge.keepalive, Some(Duration::from_secs(45)));
+        assert!(edge.retry_min.is_none());
+    }
+
+    #[tokio::test]
+    async fn retry_flags_listen_only_exit_2_before_network() {
+        let hub_cli = Cli::try_parse_from([
+            "xproxy",
+            "hub",
+            "--listen",
+            "127.0.0.1:0",
+            "--passwd",
+            "test",
+            "--retry-min",
+            "1s",
+        ])
+        .expect("hub listen-only retry flags parse");
+        let Cmd::Hub(hub) = hub_cli.cmd else {
+            panic!("expected hub");
+        };
+        assert_eq!(run_hub(hub).await, 2);
+
+        let edge_cli = Cli::try_parse_from([
+            "xproxy",
+            "edge",
+            "--listen",
+            "127.0.0.1:0",
+            "--passwd",
+            "test",
+            "--retry-count",
+            "3",
+        ])
+        .expect("edge listen-only retry flags parse");
+        let Cmd::Edge(edge) = edge_cli.cmd else {
+            panic!("expected edge");
+        };
+        assert_eq!(run_edge(edge).await, 2);
+    }
+
+    #[test]
+    fn keepalive_cli_mapping() {
+        assert_eq!(build_keepalive(None), Some(Duration::from_secs(30)));
+        assert_eq!(
+            build_keepalive(Some(parse_duration("0s").unwrap())),
+            None,
+            "0s disables keepalive"
+        );
+        assert_eq!(
+            build_keepalive(Some(parse_duration("45s").unwrap())),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(
+            build_keepalive(Some(parse_duration("500ms").unwrap())),
+            Some(Duration::from_millis(500))
+        );
+    }
+
+    #[test]
+    fn retry_cli_defaults_are_none_and_role_specific() {
+        assert!(build_retry_policy(RetryRole::Hub, None, None, None, true)
+            .unwrap()
+            .is_none());
+        assert!(build_retry_policy(RetryRole::Edge, None, None, None, true)
+            .unwrap()
+            .is_none());
+        assert!(xproxy::transport::LinkConfig::default().retry.is_none());
+
+        let hub = build_retry_policy(RetryRole::Hub, None, None, Some(1), true)
+            .unwrap()
+            .expect("retry-count constructs a policy");
+        assert_eq!(hub.initial, Duration::from_millis(500));
+        assert_eq!(hub.max, Duration::from_secs(10));
+        assert_eq!(hub.factor, 2.0);
+        assert_eq!(hub.jitter, 0.0);
+        assert_eq!(hub.max_attempts, Some(1));
+
+        let edge = build_retry_policy(RetryRole::Edge, None, None, Some(1), true)
+            .unwrap()
+            .expect("retry-count constructs a policy");
+        assert_eq!(edge.max, Duration::from_secs(5));
+        assert_ne!(edge.max, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn retry_cli_individual_flags_and_count() {
+        let min_only = build_retry_policy(
+            RetryRole::Edge,
+            Some(Duration::from_secs(2)),
+            None,
+            None,
+            true,
+        )
+        .unwrap()
+        .expect("retry-min constructs a policy");
+        assert_eq!(min_only.initial, Duration::from_secs(2));
+        assert_eq!(min_only.max, Duration::from_secs(5), "role default max");
+
+        let max_only = build_retry_policy(
+            RetryRole::Hub,
+            None,
+            Some(Duration::from_secs(3)),
+            None,
+            true,
+        )
+        .unwrap()
+        .expect("retry-max constructs a policy");
+        assert_eq!(max_only.initial, Duration::from_millis(500));
+        assert_eq!(max_only.max, Duration::from_secs(3));
+
+        let unlimited = build_retry_policy(RetryRole::Edge, None, None, Some(0), true)
+            .unwrap()
+            .expect("retry-count 0 constructs a policy");
+        assert_eq!(unlimited.max_attempts, None, "0 means unlimited");
+        assert_eq!(unlimited.max, Duration::from_secs(5));
+
+        let limited = build_retry_policy(RetryRole::Hub, None, None, Some(7), true)
+            .unwrap()
+            .expect("retry-count N constructs a policy");
+        assert_eq!(limited.max_attempts, Some(7));
+    }
+
+    #[test]
+    fn retry_cli_requires_connect_and_validates_bounds() {
+        for role in [RetryRole::Hub, RetryRole::Edge] {
+            let error = build_retry_policy(role, None, None, Some(1), false).unwrap_err();
+            assert!(error.contains("--connect"), "{error}");
+            let error =
+                build_retry_policy(role, Some(Duration::ZERO), None, None, true).unwrap_err();
+            assert!(error.contains("--retry-min"), "{error}");
+            let error =
+                build_retry_policy(role, None, Some(Duration::ZERO), None, true).unwrap_err();
+            assert!(error.contains("--retry-max"), "{error}");
+            let error = build_retry_policy(
+                role,
+                Some(Duration::from_secs(5)),
+                Some(Duration::from_secs(1)),
+                None,
+                true,
+            )
+            .unwrap_err();
+            assert!(error.contains("--retry-max"), "{error}");
+        }
+
+        // The edge default ceiling is 5s, so a 10s floor is invalid without
+        // an explicit larger maximum.
+        let error = build_retry_policy(
+            RetryRole::Edge,
+            Some(Duration::from_secs(10)),
+            None,
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(error.contains("--retry-max"), "{error}");
     }
 }
