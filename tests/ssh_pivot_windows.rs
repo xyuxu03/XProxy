@@ -131,6 +131,28 @@ fn require_tool(program: &str, ci: bool) {
     );
 }
 
+/// Resolve a tool's absolute path. Win32 sshd re-execs itself and refuses
+/// to start from a bare PATH lookup (`sshd re-exec requires execution with
+/// an absolute path`), so the server spawn must use the resolved value.
+fn tool_path(program: &str) -> PathBuf {
+    let output = std::process::Command::new("where.exe")
+        .arg(program)
+        .output()
+        .unwrap_or_else(|error| panic!("where.exe {program}: {error}"));
+    assert!(
+        output.status.success(),
+        "where.exe {program} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let path = stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_else(|| panic!("where.exe {program} returned no path"));
+    PathBuf::from(path)
+}
+
 /// Restores every machine-visible thing the smoke may touch. Every field
 /// uses take-semantics so running it twice (explicit async cleanup plus
 /// the sync Drop fallback after a panic) stays idempotent.
@@ -354,7 +376,7 @@ async fn ssh_pivot_attaches_edge_and_socks_reaches_target_on_windows() {
 
         let sshd_stderr = std::fs::File::create(base.join("sshd.err")).expect("create sshd log");
         cleanup.sshd = Some(
-            Command::new("sshd.exe")
+            Command::new(tool_path("sshd.exe"))
                 .arg("-D")
                 .arg("-e")
                 .arg("-f")
