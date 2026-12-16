@@ -1,17 +1,3 @@
-//! The three control frontends: interactive TTY, batch script and JSONL.
-//!
-//! All of them drive the same [`Executor`]; they differ only in how commands
-//! arrive and how results are rendered. With `--json`, stdout is reserved for
-//! JSONL and human diagnostics go to stderr.
-//!
-//! The frontend implementations are split by mode:
-//!
-//! * [`run`] selects the mode and wires the process streams;
-//! * `script` runs `-c`/`--script` batches;
-//! * `jsonl` runs the request/result protocol and streams runtime events;
-//! * `tty` runs the interactive REPL and shutdown handling;
-//! * `render` formats human and JSON results.
-
 mod jsonl;
 mod render;
 mod script;
@@ -32,7 +18,6 @@ use serde_json::Value;
 use crate::control::backend::Backend;
 use crate::control::executor::{ControlOptions, Executor};
 
-/// Run the frontend selected by `options` against `backend`.
 pub async fn run<B: Backend>(options: ControlOptions, backend: B) -> i32 {
     if let Err(error) = options.validate() {
         eprintln!("[-] {}", error.message);
@@ -67,7 +52,6 @@ pub async fn run<B: Backend>(options: ControlOptions, backend: B) -> i32 {
     run_tty(&exec, &options, stdin, &mut out).await
 }
 
-/// Listener address for a successful long-lived command, used to emit `ready`.
 fn listen_address(cmd: &str, data: &Value) -> Option<String> {
     let field = |key: &str| data.get(key).and_then(Value::as_str).map(str::to_string);
     match cmd {

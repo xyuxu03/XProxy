@@ -1,20 +1,4 @@
 #!/usr/bin/env bash
-# Docker verification for the current XProxy v3 implementation.
-#
-# Topology:
-#   hub -> edge1 -> edge2 -> target (nginx)
-#
-# Assertions:
-#   1. baseline:        unique target body is reachable from the host
-#   2. SOCKS5:          curl --socks5-hostname via hub reaches target
-#   3. forward local:   curl hub's local listener reaches target
-#   4. forward remote:  curl edge2's remote listener reaches target
-#   5. file push:       unique hub-side file reaches edge2 with matching sha256
-#   6. file pull:       unique edge2-side file reaches hub with matching sha256
-#
-# Usage:
-#   bash tests/docker/run.sh
-#   KEEP=1 bash tests/docker/run.sh   # keep the compose project for debugging
 set -uo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")"
@@ -87,8 +71,6 @@ check_http() {
 check_socks() {
   local name="$1"
   local body
-  # The SOCKS listener binds 127.0.0.1 inside the hub container, so probe it
-  # from that network namespace rather than through Docker's host port mapping.
   if body=$($COMPOSE exec -T hub curl -fsS --max-time 15 --socks5-hostname "127.0.0.1:${SOCKS_PORT}" "http://${TARGET_IP}:${TARGET_CONTAINER_PORT}/" 2>/tmp/xproxy-docker-curl.err) && [[ "$body" == *"$EXPECTED"* ]]; then
     pass=$((pass + 1))
     log "PASS ${name}"

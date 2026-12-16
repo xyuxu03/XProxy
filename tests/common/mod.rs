@@ -1,4 +1,3 @@
-//! Shared helpers for the binary-level control/SOCKS end-to-end tests.
 #![allow(dead_code)]
 
 use std::path::Path;
@@ -108,9 +107,6 @@ pub async fn stop_all(hub: &mut Child, edges: &mut [&mut Child], server: JoinHan
     server.abort();
 }
 
-// ---------------------------------------------------------------------------
-// real --decoy-backend helpers
-
 #[derive(Debug)]
 pub struct RecordedRequest {
     pub head: String,
@@ -119,28 +115,11 @@ pub struct RecordedRequest {
 
 pub type Responder = Arc<dyn Fn(&RecordedRequest) -> Vec<u8> + Send + Sync>;
 
-/// Dial budget for the refused-port probe: a candidate only counts as
-/// provably refused when the refusal lands within this window, matching the
-/// budgets the consuming tests use for backend dials.
 #[cfg(not(target_os = "windows"))]
 pub const REFUSAL_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// (Unix only) Find a loopback port that provably refuses connections.
-///
-/// Binding an ephemeral port (0) and releasing it is NOT deterministic:
-/// the freed port returns to the dynamic-port pool shared by every
-/// concurrent port-0 listener, so another test's silent listener can claim it
-/// and the decoy dial then *succeeds*, turning an expected 502 into a 504
-/// regardless of the connect budget. Instead this probes fixed low ports —
-/// outside the ephemeral range, which port-0 listeners never pick — and
-/// accepts a candidate only when a direct dial is refused immediately.
-/// Windows must NOT use this probe: its CI runners drop low-port dials
-/// entirely (job 145968807940 timed out on all candidates), so Windows uses
-/// the `0.0.0.0` fixture from [`find_unreachable_backend_url`] instead.
 #[cfg(not(target_os = "windows"))]
 pub async fn find_refused_port() -> u16 {
-    // Well-known services that are never listening in CI, led by discard (9)
-    // and echo (7). Connecting to low ports needs no privilege anywhere.
     const CANDIDATES: [u16; 8] = [9, 7, 1, 19, 17, 13, 11, 79];
     let mut skipped: Vec<String> = Vec::new();
     for port in CANDIDATES {
@@ -150,8 +129,6 @@ pub async fn find_refused_port() -> u16 {
         )
         .await;
         match attempt {
-            // The only acceptable outcome: an immediate refusal — exactly what
-            // the backend dial under test will observe moments later.
             Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
                 return port;
             }
@@ -169,19 +146,6 @@ pub async fn find_refused_port() -> u16 {
     );
 }
 
-/// Full `--decoy-backend` URL the decoy proxy deterministically cannot reach,
-/// returned verbatim so callers must not rewrite the authority (the Windows
-/// fixture host is `0.0.0.0` and must never be swapped for loopback).
-///
-/// * Windows: `http://0.0.0.0:9`. Connecting to the unspecified address fails
-///   immediately with os error 10049 / WSAEADDRNOTAVAIL
-///   (`ErrorKind::AddrNotAvailable`) — CI-verified, independent of firewall
-///   state or refusal timing, and NOT ConnectionRefused. The refusal probe
-///   is unusable there because the CI runners drop low-port dials entirely
-///   (job 145968807940 timed out on all probe candidates).
-/// * Unix: a probe-certified low port (`http://127.0.0.1:<port>`) that
-///   refuses immediately with ECONNREFUSED; `0.0.0.0` would hit loopback
-///   there and is not deterministic.
 pub async fn find_unreachable_backend_url() -> String {
     #[cfg(target_os = "windows")]
     {
@@ -193,8 +157,6 @@ pub async fn find_unreachable_backend_url() -> String {
     }
 }
 
-/// A loopback HTTP origin for the decoy backend: one connection per request,
-/// records every request (head + body) and answers via `responder`.
 pub async fn spawn_decoy_backend(
     responder: Responder,
 ) -> (u16, Arc<Mutex<Vec<RecordedRequest>>>, JoinHandle<()>) {
@@ -243,8 +205,6 @@ pub async fn spawn_decoy_backend(
                 body.truncate(content_length);
                 let record = RecordedRequest { head, body };
                 let response = responder(&record);
-                // Record before answering so a client that saw the response can
-                // immediately assert on the recorded request.
                 sink.lock().expect("record lock").push(record);
                 let _ = sock.write_all(&response).await;
                 let _ = sock.shutdown().await;
@@ -254,9 +214,6 @@ pub async fn spawn_decoy_backend(
     (port, recorded, server)
 }
 
-/// curl without `--fail`: returns the HTTP status code, the body and the raw
-/// response text (headers included) so error statuses (500/502/413) and
-/// header hygiene can both be asserted.
 pub async fn run_curl_probe(extra: &[&str]) -> Result<(u16, String, String), String> {
     let mut command = tokio::process::Command::new("curl");
     command.args(["--silent", "--show-error", "--max-time", "15", "-i"]);

@@ -1,24 +1,3 @@
-//! Node driver: the shared runtime skeleton every hub and edge runs.
-//!
-//! Responsibilities (split between this file and the role-specific modules):
-//!
-//! * attach links  — Noise/yamux session bring-up, role/class validation
-//!   (hub links are always children; an edge has exactly one rootward
-//!   parent link), topological registration, resync-on-change;
-//! * dispatch      — a single consumer loop per node handling every control
-//!   envelope: local Open execution via [`NodeOps`], relay with per-link
-//!   req-id translation, Sync flooding and upstream subtree reports;
-//! * supervision   — link-down pruning (`Topology::on_link_down` + session
-//!   table sweep, design §7.6), liveness pings, binding GC;
-//! * opening flows — [`NodeDriver::open_target`] is the typed primitive
-//!   runtimes use to establish data sessions with any node (SOCKS,
-//!   forwards, files, exec).
-//!
-//! Correlation invariant: the originating `req_id` doubles as the supervised
-//! session id on both ends; relays translate it per link through *bindings* —
-//! bidirectional so responses, Close messages and data streams all find
-//! their way back through the same record.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,23 +18,15 @@ use crate::wire::links::{LinkClass, LinkSet};
 use crate::wire::noise::{Framing, NoiseConfig, Side, DEFAULT_CHAIN_ID};
 use crate::wire::session::{Incoming, PeerInfo, PeerSession};
 
-/// Liveness probe period per link.
 const PING_INTERVAL: Duration = Duration::from_secs(30);
-/// Pings are ordinary RPCs on a live link; give them the normal budget.
 const PING_TIMEOUT: Duration = RPC_TIMEOUT;
-/// Bindings whose Open never completed are swept after this long (every
-/// request is time-boxed, so nothing legitimate survives here).
 const PENDING_BINDING_TTL: Duration = Duration::from_secs(60);
 
-/// Identity + transport parameters every link uses.
 pub struct DriverConfig {
     pub own_id: PeerId,
     pub role: Role,
-    /// Optional stable label advertised in Hello capabilities and used by
-    /// the hub for tunnel re-attachment after restarts.
     pub label: Option<String>,
     pub noise: NoiseConfig,
-    /// RPC timeout for control flows.
     pub rpc_timeout: Duration,
 }
 
@@ -84,67 +55,46 @@ impl DriverConfig {
     }
 }
 
-/// What the driver hands the role-specific executor for one Open.
 pub struct OpenCtx {
-    /// Handle back to the driver (table access, id allocation...).
     pub driver: Arc<NodeDriver>,
-    /// Session toward the immediate origin side of the request (for
-    /// relayed requests this is the relay link, not the true origin).
     pub session: PeerSession,
-    /// The immediate link peer.
     pub from: PeerInfo,
-    /// Correlation id as seen on this link; also the session id to register.
     pub req: SessId,
 }
 
 impl OpenCtx {
-    /// Open the data stream back toward the origin side, tagged with the
-    /// request id this node saw.
     pub async fn open_data(&self) -> Result<yamux::Stream> {
         self.session.open_tagged(self.req).await
     }
 
-    /// Operate on the supervised session table.
     pub fn table(&self) -> SessionTableHandle {
         self.driver.table()
     }
 
-    /// A fresh cancel pair for a record about to be inserted.
     pub fn new_cancel(&self) -> (CancelToken, crate::core::CancelGuard) {
         crate::core::cancel_pair()
     }
 
-    /// Self identity (tests and tooling).
     pub fn own_id(&self) -> PeerId {
         self.driver.own_id()
     }
 }
 
-/// Role-specific behavior; executors live in `hub::runtime` / `edge::runtime`.
 #[async_trait::async_trait]
 pub trait NodeOps: Send + std::marker::Sync + 'static {
-    /// Execute an Open addressed to THIS node. Return the OpenAck the origin
-    /// should see (ok=false + error on refusals). Side effects (dial,
-    /// listener, process, file) happen here; use `ctx.open_data()` for the
-    /// data stream and `ctx.table()` to register a supervised record.
     async fn execute_open(&self, ctx: OpenCtx, open: Open) -> ControlMsg;
 
-    /// A link came up (after registration; resync already triggered).
     async fn on_link_up(&self, peer: PeerInfo, class: LinkClass) {
         let _ = (peer, class);
     }
 
-    /// The authoritative topology changed (hub: post-broadcast; edges can
-    /// ignore this). Registries re-sync here.
     async fn on_topology_dirty(&self) {}
 
-    /// A link went down; `pruned` carries everything cut below it.
     async fn on_link_down(&self, peer: PeerId, class: LinkClass, pruned: Vec<PeerId>) {
         let _ = (peer, class, pruned);
     }
 }
 
-/// Bidirectional relay binding between two links for one request.
 #[derive(Clone, Debug)]
 struct Binding {
     in_peer: PeerId,
@@ -175,9 +125,6 @@ struct DriverInner {
     parent: Mutex<Option<PeerId>>,
     root: Mutex<Option<PeerId>>,
     bindings: Mutex<HashMap<(PeerId, SessId), Binding>>,
-    /// Join handle of the binding sweeper task (weak-owned; exits when the
-    /// registry itself is dropped). Populated once by `spawn_driver`,
-    /// consumed once by `join_sweeper`.
     sweeper: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -204,10 +151,6 @@ impl DriverInner {
         }
     }
 
-    /// Remove the binding stored at `key` — only if it is still the exact
-    /// `expected` correlation. Relay teardown must never evict a newer,
-    /// unrelated binding that somehow shares the key (defensive: request
-    /// ids are monotonic, so collisions indicate a bug elsewhere).
     fn remove_binding(&self, key: (PeerId, SessId), expected: &Binding) -> bool {
         let mut map = self.bindings.lock().expect("bindings");
         match map.get(&key) {
@@ -235,7 +178,6 @@ impl DriverInner {
         }
     }
 
-    /// Drop every binding touching a dead link (link-down pruning).
     fn sweep_link(&self, peer: PeerId) {
         let mut map = self.bindings.lock().expect("bindings");
         let dead: Vec<Binding> = map
@@ -250,7 +192,6 @@ impl DriverInner {
         }
     }
 
-    /// Periodic sweep of bindings whose Open never completed.
     fn sweep_stale(&self) {
         let cutoff = Instant::now() - PENDING_BINDING_TTL;
         let mut map = self.bindings.lock().expect("bindings");
@@ -274,7 +215,6 @@ fn map_binding(
     map.lock().expect("bindings").get(&key).cloned()
 }
 
-/// Shared node runtime. Clone the `Arc` freely; tasks keep it alive.
 pub struct NodeDriver {
     inner: Arc<DriverInner>,
 }
@@ -288,7 +228,6 @@ impl std::fmt::Debug for NodeDriver {
     }
 }
 
-/// Build one driver (hub: authoritative root; edge: attaches later).
 pub fn spawn_driver(cfg: DriverConfig, ops: Arc<dyn NodeOps>) -> Arc<NodeDriver> {
     let topo = match cfg.role {
         Role::Hub => TopologyHandle::spawn_root(cfg.own_id),
@@ -310,17 +249,9 @@ pub fn spawn_driver(cfg: DriverConfig, ops: Arc<dyn NodeOps>) -> Arc<NodeDriver>
     let drv = NodeDriver {
         inner: Arc::new(inner),
     };
-    // Sweeper ownership: the task holds the registry only WEAKLY, so it
-    // (a) keeps sweeping while the driver lives, and (b) exits on its
-    // next tick once the last owner drops the NodeDriver (design §7.1: no
-    // immortal cleanup task may pin the runtime). Its handle goes into
-    // the supervised task registry so owners can join it via
-    // teardown_report if they want deterministic proof of the exit.
     let weak_sweeper = Arc::downgrade(&drv.inner);
     let sweeper_handle = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(30));
-        // First tick fires immediately; skip it so the loop arcs with the
-        // steady cadence the registry expects.
         tick.tick().await;
         loop {
             tick.tick().await;
@@ -331,16 +262,11 @@ pub fn spawn_driver(cfg: DriverConfig, ops: Arc<dyn NodeOps>) -> Arc<NodeDriver>
             sweeper.sweep_stale();
         }
     });
-    // Register the handle for an idempotent, joinable stop (see
-    // NodeDriver::join_sweeper); the only strong registry owner remains
-    // the returned driver.
     *drv.inner.sweeper.lock().expect("sweeper slot") = Some(sweeper_handle);
     Arc::new(drv)
 }
 
 impl NodeDriver {
-    // --- accessors -----------------------------------------------------------
-
     pub fn own_id(&self) -> PeerId {
         self.inner.cfg.own_id
     }
@@ -385,27 +311,14 @@ impl NodeDriver {
         *self.inner.root.lock().expect("root")
     }
 
-    /// Fresh correlation/session id (never 0: the control tag owns that).
     pub fn alloc_req(&self) -> SessId {
         SessId(self.inner.reqs.fetch_add(1, Ordering::Relaxed))
     }
 
-    /// Detach the binding sweeper's join handle (idempotent: the slot is
-    /// taken exactly once). After taking it, drop every NodeDriver Arc
-    /// and await the handle: the sweeper holds only a weak registry
-    /// reference, so it exits at its next tick once the driver is gone.
     pub fn take_sweeper_handle(&self) -> Option<tokio::task::JoinHandle<()>> {
         self.inner.sweeper.lock().expect("sweeper slot").take()
     }
 
-    // --- link bring-up -------------------------------------------------------
-
-    /// Attach a freshly accepted/dialed transport connection.
-    ///
-    /// `dialed` marks links this node initiated (the Noise initiator side).
-    /// Class rules: a hub takes only Edge children; an edge takes exactly
-    /// one rootward parent (a Hub peer, or an Edge we dialed toward) and
-    /// any number of Edge children.
     pub async fn attach<T>(self: &Arc<Self>, io: T, dialed: bool) -> Result<PeerSession>
     where
         T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -441,14 +354,8 @@ impl NodeDriver {
                 *self.inner.parent.lock().expect("parent") = Some(sess.peer_id());
                 let _ = self.inner.topo.set_uplink(Some(sess.peer_id())).await;
                 if sess.peer().role == Role::Hub {
-                    // Parent is the hub itself: root identity known at once.
                     *self.inner.root.lock().expect("root") = Some(sess.peer_id());
                 }
-                // Gaining a rootward link must (re)publish the whole
-                // pre-existing subtree: children that attached while this
-                // node was rootless are otherwise never announced, and a
-                // fresh hub flood could then wipe their rows without any
-                // later event to restore them.
                 self.after_topology_change().await;
             }
             LinkClass::Child => {
@@ -463,13 +370,11 @@ impl NodeDriver {
                         sess.dead_link("topology rejected the link");
                         Error::Topology(format!("{e}"))
                     })?;
-                // Resync on both fresh and known-child reconnects (§7.6).
                 let _ = changed;
                 self.after_topology_change().await;
             }
         }
 
-        // Per-link machinery: dispatcher drain + death watch + liveness.
         let dispatcher_drv = Arc::clone(self);
         tokio::spawn(async move {
             dispatch_loop(dispatcher_drv, inc_rx).await;
@@ -508,7 +413,6 @@ impl NodeDriver {
         }
     }
 
-    /// Link teardown: prune topology, destroy related sessions, resync.
     pub async fn on_link_dead(self: &Arc<Self>, peer: PeerId) {
         let is_parent = self.parent_peer() == Some(peer);
         let class = if is_parent {
@@ -535,7 +439,6 @@ impl NodeDriver {
                 .unwrap_or_default(),
         };
 
-        // Destroy every session riding the pruned subtree (§7.6).
         for gone in &pruned {
             self.inner.table.cancel_by_peer(*gone).await;
         }
@@ -551,10 +454,6 @@ impl NodeDriver {
         self.after_topology_change().await;
     }
 
-    // --- topology sync -------------------------------------------------------
-
-    /// React to any local topology change: hubs broadcast the authoritative
-    /// snapshot (Flood), edges push their subtree report rootward.
     pub async fn after_topology_change(self: &Arc<Self>) {
         match self.inner.cfg.role {
             Role::Hub => {
@@ -565,8 +464,6 @@ impl NodeDriver {
         }
     }
 
-    /// Hub: flood the authoritative Sync{epoch, entries} to every link.
-    /// Bumps the epoch first so edges cannot misjudge it as stale.
     pub async fn broadcast_sync(self: &Arc<Self>) {
         if self.inner.topo.bump_epoch().await.is_err() {
             return;
@@ -591,7 +488,6 @@ impl NodeDriver {
         }
     }
 
-    /// Edge: push the subtree report toward the root.
     pub async fn upsync_report(self: &Arc<Self>) {
         let Some(root) = self.root_peer() else {
             tracing::debug!("upsync skipped: no root known yet");
@@ -620,16 +516,6 @@ impl NodeDriver {
         }
     }
 
-    // --- opening flows ------------------------------------------------------
-
-    /// Establish a data session with `dst` (which may be many hops away).
-    ///
-    /// Returns the executor-side ack plus the data stream when the kind
-    /// produces one (`Listen` bindings return `None`). Every Open/OpenAck
-    /// carries `req`/`stream_id` (design §4.3) and the whole flow is bounded
-    /// by the RPC timeout (§7.3). The caller's request id is echoed back in
-    /// `ack.stream_id` (relays translate), doubling as the supervised
-    /// session id on every hop.
     pub async fn open_target(
         self: &Arc<Self>,
         dst: PeerId,
@@ -694,15 +580,11 @@ impl NodeDriver {
         Ok((ack, Some(stream)))
     }
 
-    // --- incoming envelope processing ---------------------------------------
-
     async fn handle_incoming(self: &Arc<Self>, from: PeerInfo, env: Envelope) {
         let Envelope { dst, req, msg } = env;
         let me = self.inner.cfg.own_id;
 
         match msg {
-            // Responses ride back through bindings (relays) — originator
-            // sessions complete them via pending waiters before this point.
             ControlMsg::OpenAck(ack) => {
                 self.relay_back_openack(from.peer_id, req, ack).await;
             }
@@ -710,8 +592,6 @@ impl NodeDriver {
                 self.relay_back_pinglike(from.peer_id, req).await;
             }
             ControlMsg::Ping => {
-                // Normally never reaches here: sessions answer Pings
-                // inline. Keep a defensive Near path for correctness.
                 self.respond(from.peer_id, req, ControlMsg::Pong).await;
             }
             ControlMsg::Open(open) => match dst {
@@ -733,7 +613,6 @@ impl NodeDriver {
                 }
                 Dest::Node(target) if target == me => self.merge_upstream(from, sync).await,
                 Dest::Node(other) => {
-                    // Upstream report passing through: plain relay.
                     let msg = ControlMsg::Sync(sync);
                     self.relay_request(from, req, other, msg, false).await;
                 }
@@ -759,7 +638,6 @@ impl NodeDriver {
                 Dest::Flood => {}
             },
             ControlMsg::Hello(_) => {
-                // Capability echo: answer with our own Hello.
                 self.respond(from.peer_id, req, ControlMsg::Hello(self.hello()))
                     .await;
             }
@@ -792,11 +670,9 @@ impl NodeDriver {
                 *self.inner.root.lock().expect("root") = Some(snap.root);
             }
         }
-        // Forward the flood downstream first so children learn the root
-        // (their own reports then become possible).
         for sess in self.inner.links.sessions() {
             if sess.peer_id() == from.peer_id {
-                continue; // never bounce a flood back at its origin
+                continue;
             }
             let env = Envelope {
                 dst: Dest::Flood,
@@ -806,20 +682,11 @@ impl NodeDriver {
             let _ = sess.send_env(env).await;
         }
         self.reconcile_live_children().await;
-        // A rootside snapshot may have raced ahead (or behind) of local
-        // link facts: re-assert the reconciled subtree rootward exactly
-        // once per flood. The root's merge either finds no change (then
-        // nothing further happens — no storm) or learns exactly what the
-        // flood missed and broadcasts once more (bounded convergence).
         if self.role() == Role::Edge {
             self.upsync_report().await;
         }
     }
 
-    /// Re-assert every *live child link* into the topology table. A flood
-    /// that predates a child attach can wipe that child's row locally;
-    /// live yamux links are ground truth, so this restores them (and the
-    /// follow-up subtree report re-publishes them to the root).
     async fn reconcile_live_children(&self) {
         let parent = self.parent_peer();
         let mut reconciled = 0u32;
@@ -851,11 +718,6 @@ impl NodeDriver {
                 .merge_subtree(from.peer_id, sync.entries)
                 .await
             {
-                // Full resync after a merge: broadcast AND refresh the
-                // operator registry (sync_registry_from_topology) — the
-                // registry is what wait/topology queries read, so skipping
-                // the dirty hook would merge silently and leave `wait N`
-                // blind to the new subtree.
                 Ok(res) if res.changed => self.after_topology_change().await,
                 Ok(res) => {
                     tracing::debug!(epoch = res.epoch, "merge changed nothing; no rebroadcast");
@@ -911,7 +773,6 @@ impl NodeDriver {
 
     async fn relay_back_pinglike(self: &Arc<Self>, arrived_from: PeerId, req: SessId) {
         let Some(binding) = self.inner.binding_at((arrived_from, req)) else {
-            // Stray pong at a terminal hop: nothing to do.
             return;
         };
         let Some(sess) = self.inner.links.get(&binding.in_peer) else {
@@ -1015,12 +876,6 @@ impl NodeDriver {
         }
 
         if expects_stream {
-            // Stream mediation: wait for the executor's stream on the out
-            // link, then open a tagged stream toward the origin side and
-            // pump both directions until either end finishes. `binding`
-            // travels with the task so every exit path tears down BOTH
-            // binding keys of the exact correlation — a newer unrelated
-            // flow sharing a key can never be evicted by this teardown.
             let drv = Arc::clone(self);
             let waiter = out_sess.expect_stream(out_req).await;
             let table = self.inner.table.clone();
@@ -1051,7 +906,6 @@ impl NodeDriver {
         }
     }
 
-    /// Same budget as an ordinary stream arrival, for relayed data streams.
     async fn await_relay_stream(
         &self,
         rx: tokio::sync::oneshot::Receiver<std::result::Result<yamux::Stream, Error>>,
@@ -1091,7 +945,6 @@ impl NodeDriver {
         self.inner.remove_binding(key, &binding);
     }
 
-    /// Explicit close toward a specific node (hub `tunnel close`).
     pub async fn close_session_to(
         self: &Arc<Self>,
         dst: PeerId,
@@ -1124,8 +977,6 @@ impl NodeDriver {
     }
 }
 
-/// Kinds whose Open immediately produces a data stream. `Listen` does not:
-/// its streams hang off listener-triggered `dial_back` opens.
 fn streamy_open(open: &Open) -> bool {
     !matches!(open.kind, StreamKind::Listen)
 }
@@ -1155,9 +1006,6 @@ async fn ping_supervisor(drv: Arc<NodeDriver>, sess: PeerSession) {
     }
 }
 
-/// Pump a relayed data stream pair until both directions finish (or the
-/// supervised record is cancelled), then bury the binding — removing BOTH
-/// its keys via the carried correlation — and remove the table record.
 async fn relay_pump(
     drv: Arc<NodeDriver>,
     table: SessionTableHandle,
@@ -1165,8 +1013,6 @@ async fn relay_pump(
     in_stream: yamux::Stream,
     out_stream: yamux::Stream,
 ) {
-    // Session-id semantics unchanged: the supervised record is keyed by the
-    // origin-side req id, exactly as before.
     let sid = binding.in_req;
     let downstream = binding.out_peer;
     let upstream = binding.in_peer;
@@ -1185,19 +1031,11 @@ async fn relay_pump(
     }
     let _ = table.activate(sid).await;
 
-    // Both halves via tokio over the futures streams; copy one direction at
-    // a time so half-closes propagate as yamux FINs on the other side only
-    // when the peer truly closes.
     let a = in_stream.compat();
     let b = out_stream.compat();
     let (mut ra, mut wa) = tokio::io::split(a);
     let (mut rb, mut wb) = tokio::io::split(b);
 
-    // Full-duplex semantics with half-close propagation: EOF in one
-    // direction is the sender FIN — it must shut down that direction's
-    // destination write half so the far endpoint observes the FIN, while
-    // the reverse direction continues independently (the deep file_pull
-    // source relies on exactly this reaching the hub through a relay).
     use tokio::io::AsyncWriteExt as _;
     let up = async {
         let mut buf = vec![0u8; crate::wire::pump::PUMP_BUF_SIZE];
@@ -1221,14 +1059,9 @@ async fn relay_pump(
             let _ = table.cancel(sid, "relay pump ended").await;
         }
     }
-    // THE fix: remove the binding under its own outbound key (previously
-    // the inbound sid was used, which matched nothing and leaked both
-    // entries).
     drv.inner.remove_binding(binding.out_key(), &binding);
 }
 
-// streamy_open is consumed by the Relay decision path via the caller-supplied
-// `expects_stream` flag; keep the helper honest with a unittest.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1254,33 +1087,26 @@ mod tests {
         assert!(streamy_open(&open));
     }
 
-    /// Real 3-node synchronization coverage: three production drivers over
-    /// real Noise/yamux links, both attach orders, and the non-storming
-    /// convergence invariant (epoch stops advancing once converged).
     fn spawn_plain_driver(role: Role, label: &str) -> Arc<NodeDriver> {
         let id = PeerId::generate().unwrap();
         let ops: Arc<dyn NodeOps> = Arc::new(NullOps);
         spawn_driver(DriverConfig::new(id, role, "pw", Some(label.into())), ops)
     }
 
-    /// Attach two drivers over a fresh TCP pair. `dialer` initiates both the
-    /// transport dial (Noise initiator) and the parent side; `listener`
-    /// takes the child end.
     async fn attach_pair(
         dialer: &Arc<NodeDriver>,
         listener: &Arc<NodeDriver>,
     ) -> (PeerSession, PeerSession) {
         let (dial_io, listen_io) = shared_tcp_pair().await;
         let (rdial, rlisten) = tokio::join!(
-            dialer.attach(dial_io, /*dialed=*/ true),
-            listener.attach(listen_io, /*dialed=*/ false),
+            dialer.attach(dial_io, true),
+            listener.attach(listen_io, false),
         );
         let sess_dial = rdial.expect("dialer attach");
         let sess_listen = rlisten.expect("listener attach");
         (sess_dial, sess_listen)
     }
 
-    /// Poll the driver's topology snapshot until `check` passes.
     async fn wait_snapshot<F>(
         drv: &Arc<NodeDriver>,
         deadline: Duration,
@@ -1304,11 +1130,6 @@ mod tests {
         }
     }
 
-    /// Once converged, the epoch must be stable: repeated merges of an
-    /// unchanged subtree report must not rebroadcast (an unlabeled seed
-    /// report used to flip labels every round and storm resyncs). Allow a
-    /// short grace for in-flight reports from the convergence sequence
-    /// itself, then demand a full stop.
     async fn assert_epoch_settles(drv: &Arc<NodeDriver>) {
         tokio::time::sleep(Duration::from_millis(750)).await;
         let first = drv.topo().snapshot().await.expect("topo actor alive").epoch;
@@ -1317,30 +1138,21 @@ mod tests {
         assert_eq!(first, second, "epoch kept advancing: sync pair is storming");
     }
 
-    /// Order A — deep child first, rootward link second: edge2 attaches to
-    /// edge1 *before* edge1 gains its hub uplink. The parent-side attach
-    /// must (re)publish the whole pre-existing subtree, and the hub's
-    /// first flood (which does not know edge2 yet) must not orphan
-    /// edge2's live link at edge1.
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
     async fn two_level_topology_converges_when_deep_child_attaches_first() {
         let hub = spawn_plain_driver(Role::Hub, "hub");
         let edge1 = spawn_plain_driver(Role::Edge, "edge@e1");
         let edge2 = spawn_plain_driver(Role::Edge, "edge@e2");
 
-        // edge1 (rootless) takes a child; edge2 dials it, making it the
-        // child end of a child-facing pair.
         let _e2_pair = attach_pair(&edge2, &edge1).await;
         let deep_id = edge2.own_id();
         assert_eq!(edge2.parent_peer(), Some(edge1.own_id()));
         assert_eq!(edge1.root_peer(), None, "edge1 must be rootless yet");
 
-        // Second: edge1 gains the hub uplink.
         attach_pair(&edge1, &hub).await;
         let e1_id = edge1.own_id();
         assert_eq!(hub.parent_peer(), None);
 
-        // The hub must learn the deep child in finite, bounded time.
         let snap = wait_snapshot(
             &hub,
             Duration::from_secs(8),
@@ -1360,20 +1172,15 @@ mod tests {
             .expect("topo actor alive");
         assert_eq!(next, Some(e1_id));
 
-        // Labels stay attached to rows (regression: report None-labels).
         let e1_row = snap.entries.iter().find(|e| e.id == e1_id).unwrap();
         assert_eq!(e1_row.label.as_deref(), Some("edge@e1"));
         let deep_row = snap.entries.iter().find(|e| e.id == deep_id).unwrap();
         assert_eq!(deep_row.label.as_deref(), Some("edge@e2"));
 
-        // Settled: no further resync churn.
         assert_epoch_settles(&hub).await;
         assert_epoch_settles(&edge1).await;
     }
 
-    /// Order B — root first, deep child second: the hub knows edge1 before
-    /// edge2 attaches beneath it. Verifies hub registry refresh +
-    /// bounded convergence + non-storming, in reverse order.
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
     async fn two_level_topology_converges_when_roots_attach_first() {
         let hub = spawn_plain_driver(Role::Hub, "hub");
@@ -1390,7 +1197,6 @@ mod tests {
         )
         .await;
 
-        // Second: the deep child attaches below the settled edge1.
         attach_pair(&edge2, &edge1).await;
         let deep_id = edge2.own_id();
 
@@ -1418,8 +1224,6 @@ mod tests {
         assert_epoch_settles(&edge1).await;
     }
 
-    /// Minimal no-op executor: relayed Opens answered with a nack. The
-    /// relay's own executor is never addressed in these tests.
     struct NullOps;
 
     #[async_trait::async_trait]
@@ -1450,13 +1254,6 @@ mod tests {
         }
     }
 
-    /// Relay setup/teardown over the production path: two real link
-    /// sessions, the production dispatch loop, a relayed Open+Ack with a
-    /// data stream, then a normal pump end. Both binding keys — the
-    /// origin-side `(in_peer, in_req)` and the outbound `(out_peer,
-    /// out_req)` — must be gone afterwards, along with the supervised
-    /// record; and a refused second Open must tear its own binding down the
-    /// same way.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn relay_binding_teardown_removes_both_keys() {
         let relay_id = crate::core::PeerId::generate().unwrap();
@@ -1466,9 +1263,6 @@ mod tests {
         let noise = NoiseConfig::from_passwd("pw", DEFAULT_CHAIN_ID, Framing::Prefix);
         let timeout = Duration::from_secs(4);
 
-        // Link pair toward the ORIGIN (upstream) and the EXECUTOR
-        // (downstream). The relay holds one end of each; the test plays the
-        // other two nodes with raw sessions on the opposite ends.
         let (origin_io, origin_relay_io) = tcp_pair().await;
         let (exec_io, exec_relay_io) = tcp_pair().await;
 
@@ -1532,14 +1326,9 @@ mod tests {
         let exec_sess = exec_sess_res.expect("executor-link session");
         let origin = origin_res.expect("origin session");
         let executor = exec_res.expect("executor session");
-        // Routing identities are *how the relay sees each remote*: a raw
-        // session's `peer_id` is the remote's advertised id, so take them
-        // from the relay-side sessions (up_sess/exec_sess), not from the
-        // origin/executor handles (whose remote view is the relay itself).
         let origin_peer = up_sess.peer_id();
         let exec_peer = exec_sess.peer_id();
 
-        // Production routing + dispatch wiring.
         drv.links().upsert(up_sess.clone());
         drv.links().upsert(exec_sess.clone());
         drv.topo()
@@ -1551,14 +1340,6 @@ mod tests {
         let dispatch_exec = Arc::clone(&drv);
         tokio::spawn(dispatch_loop(dispatch_exec, exec_inc_rx));
 
-        // The executor plays its role over its own control channel: it
-        // accepts the happy-path Open (ack + tagged stream + payload) and
-        // refuses the second one. This exercises the production envelope
-        // path end-to-end including the req-id translation. The happy-path
-        // ack is explicitly gated: the relay flips `established` the
-        // instant the OpenAck lands, so the test snapshots the binding
-        // (both keys registered, established == false) BEFORE the ack is
-        // allowed out — no scheduling race left to lose.
         let happy_target = "relay-happy.example:9";
         let refuse_target = "relay-refuse.example:1";
         let (ack_permit_tx, mut ack_permit_rx) = tokio::sync::mpsc::channel::<()>(1);
@@ -1569,8 +1350,6 @@ mod tests {
                 };
                 match open.target.as_str() {
                     t if t == happy_target => {
-                        // Hold the Openack until the test has observed the
-                        // pre-establishment binding state.
                         ack_permit_rx
                             .recv()
                             .await
@@ -1618,7 +1397,6 @@ mod tests {
             }
         });
 
-        // --- part 1: successful relay (normal pump-end teardown) ---
         let happy_req = SessId(1001);
         let waiter = origin.expect_stream(happy_req).await;
         origin
@@ -1634,9 +1412,6 @@ mod tests {
             .await
             .expect("open sent");
 
-        // Setup assertion: the relay registered the binding under BOTH keys.
-        // The registry lock is taken inside a block so the guard is provably
-        // dropped BEFORE the poll sleep — never held across an await.
         let binding = {
             let deadline = Instant::now() + Duration::from_secs(4);
             loop {
@@ -1667,39 +1442,27 @@ mod tests {
             "deterministic pre-ack: the gated executor cannot have answered yet"
         );
         let relayed_req = binding.out_req;
-        // Release the gated ack: established flips only now, after the
-        // pre-establishment snapshot above was taken.
         ack_permit_tx
             .send(())
             .await
             .expect("permit channel stays alive for the ack release");
 
-        // The stream injected on the origin side carries the payload; keep
-        // the write half and FIN it so the relay pump observes a full
-        // close and runs its cleanup.
         let injected = origin
             .await_stream(waiter)
             .await
             .expect("stream relayed back");
         let compat = injected.compat();
         let (mut r, mut w) = tokio::io::split(compat);
-        // The relay pump propagates EOF only once BOTH directions close,
-        // so read the exact payload instead of draining until EOF, then
-        // FIN our half so the pump can finish and run its teardown.
         let mut got = [0u8; "relay-teardown-check".len()];
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         r.read_exact(&mut got).await.expect("read relayed payload");
         assert_eq!(&got, b"relay-teardown-check");
         w.shutdown().await.expect("origin FINs its half");
 
-        // Wait (bounded) until pump cleanup finished: BOTH binding keys and
-        // the supervised record must be gone, with no stray duplicate keys.
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             let in_gone = drv.inner.binding_at((origin_peer, happy_req)).is_none();
             let out_gone = drv.inner.binding_at((exec_peer, relayed_req)).is_none();
-            // Same lock discipline: the guard lives only inside the block,
-            // dropped before the awaited table probe below.
             let no_stray = {
                 let map = drv.inner.bindings.lock().expect("bindings");
                 !map.values()
@@ -1718,7 +1481,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        // --- part 2: refused Open tears its binding down too ---
         let refused_req = SessId(1002);
         let ack = origin
             .rpc_with(
@@ -1738,8 +1500,6 @@ mod tests {
         assert!(!a.ok, "executor side must refuse");
         assert_eq!(a.req, refused_req, "ack re-correlated to the origin req");
 
-        // relay_back_openack removed the binding before forwarding the ack,
-        // so no settling wait is needed: nothing remains for either key.
         assert!(
             drv.inner.binding_at((origin_peer, refused_req)).is_none(),
             "inbound key removed on refusal"
@@ -1751,13 +1511,9 @@ mod tests {
         );
 
         executor_service.abort();
-        // Holding the origin channel open merely kept its raw session alive;
-        // nothing else is expected on it in the happy path.
         drop(org_inc_rx);
     }
 
-    /// remove_binding evicts only the exact correlation it is handed: a
-    /// newer binding occupying the same key must survive stale teardown.
     #[tokio::test]
     async fn stale_teardown_never_evicts_unrelated_bindings() {
         let id = PeerId::generate().unwrap();
@@ -1774,9 +1530,8 @@ mod tests {
             created: Instant::now(),
         };
         let stale = mk(1, 10);
-        let newer = mk(2, 10); // shares the out key, different correlation
+        let newer = mk(2, 10);
 
-        // Force the collision state newer-overwrote-at-key directly.
         {
             let mut map = drv.inner.bindings.lock().expect("bindings");
             for k in newer.keys() {
@@ -1785,7 +1540,6 @@ mod tests {
         }
         let shared = (newer.out_peer, SessId(10));
 
-        // Stale teardown must refuse and leave the newer binding intact.
         assert!(
             !drv.inner.remove_binding(shared, &stale),
             "stale teardown must not report success"
@@ -1796,7 +1550,6 @@ mod tests {
             assert_eq!(map.get(&shared).unwrap().in_req, SessId(2));
         }
 
-        // Exact teardown removes both its keys.
         assert!(drv.inner.remove_binding(shared, &newer));
         {
             let map = drv.inner.bindings.lock().expect("bindings");
@@ -1805,24 +1558,10 @@ mod tests {
             }
         }
 
-        // Unknown keys are a quiet no-op.
         let absent = (PeerId::generate().unwrap(), SessId(999));
         assert!(!drv.inner.remove_binding(absent, &stale));
     }
 
-    /// Relay pump half-close propagation: a FIN in either direction must
-    /// surface as a write-half shutdown on the opposite endpoint, while
-    /// the reverse direction keeps carrying bytes. Proves all three:
-    ///
-    /// 1. executor FIN → origin reads its bytes then **sees EOF** through
-    ///    the relay (the deep file_pull defect: without the propagation the
-    ///    origin side hangs forever at read_to_end);
-    /// 2. bytes the origin writes **after** the peer FIN still reach the
-    ///    executor (reverse direction unaffected);
-    /// 3. origin FIN → executor sees EOF (other direction too).
-    ///
-    /// Both ends are raw full-duplex yamux streams and the relay runs the
-    /// REAL relay_request → mediation → relay_pump path.
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
     async fn relay_pump_propagates_half_close_in_each_direction() {
         let relay_id = crate::core::PeerId::generate().unwrap();
@@ -1907,8 +1646,6 @@ mod tests {
         let dispatch_exec = Arc::clone(&drv);
         tokio::spawn(dispatch_loop(dispatch_exec, exec_inc_rx));
 
-        // The executor adopts the relayed open, acks, opens its data stream
-        // and hands the test its end.
         let (exec_stream_tx, mut exec_stream_rx) =
             tokio::sync::mpsc::channel::<(SessId, yamux::Stream)>(4);
         let executor_side = {
@@ -1941,8 +1678,6 @@ mod tests {
             })
         };
 
-        // Origin registers the stream waiter BEFORE the Open (production
-        // ordering), then asks for the relayed data session.
         let req = SessId(7777);
         let waiter = origin.expect_stream(req).await;
         origin
@@ -1962,14 +1697,12 @@ mod tests {
             .await
             .expect("executor end arrives")
             .expect("executor service alive");
-        let _ = relayed_req; // req translation belongs to the relay
+        let _ = relayed_req;
         let mut origin_end = origin
             .await_stream(waiter)
             .await
             .expect("origin stream injected");
 
-        // --- 1. executor FIN: the relay shuts down the opposite write half
-        // so the ORIGIN observes EOF (deep file_pull defect).
         use futures_util::io::AsyncWriteExt as _;
         exec_end
             .write_all(b"down-payload")
@@ -1989,8 +1722,6 @@ mod tests {
             "origin received exactly the bytes before FIN"
         );
 
-        // --- 2. reverse data AFTER the peer FIN: origin writes still reach
-        // the executor on the still-open direction.
         origin_end
             .write_all(b"reverse-after-fin")
             .await
@@ -2002,8 +1733,6 @@ mod tests {
             .expect("executor reads the reverse bytes");
         assert_eq!(&reverse_buf, b"reverse-after-fin");
 
-        // --- 3. origin FIN: the executor observes EOF in the other
-        // direction.
         origin_end
             .write_all(b"final-chunk")
             .await
@@ -2021,11 +1750,6 @@ mod tests {
         drop(executor_side);
     }
 
-    /// Binding sweeper lifecycle: while the owner is alive, pending
-    /// binding TTL sweeping keeps working; once all NodeDriver Arcs drop,
-    /// the weak-referenced sweeper exits (joinable) and the DriverInner
-    /// registry is released (no immortal task pinning the runtime).
-    /// Paused time drives the 30s tick / 60s TTL instantly.
     #[tokio::test(start_paused = true)]
     async fn binding_sweeper_sweeps_while_alive_then_exits_on_owner_drop() {
         let cfg = DriverConfig::new(
@@ -2036,7 +1760,6 @@ mod tests {
         );
         let drv = spawn_driver(cfg, Arc::new(NullOps));
 
-        // The sweeper's handle detaches exactly once (idempotent slot).
         let sweeper_handle = drv
             .take_sweeper_handle()
             .expect("sweeper handle registered");
@@ -2045,7 +1768,6 @@ mod tests {
             "second take is a no-op (idempotent)"
         );
 
-        // Plant a stale pending binding directly in the registry.
         let stale_key = {
             let pid = crate::core::PeerId::generate().unwrap();
             let stale = Binding {
@@ -2068,20 +1790,12 @@ mod tests {
             "stale binding planted"
         );
 
-        // While the owner is alive: run past the first sweep tick (t=30s
-        // paused) and require the stale binding to be reaped — the weak
-        // ownership cannot degrade the sweep behavior.
         tokio::time::sleep(Duration::from_secs(45)).await;
         assert!(
             drv.inner.binding_at(stale_key).is_none(),
             "live sweeper must reap stale pending bindings"
         );
 
-        // Now the lifecycle half: drop the LAST strong driver Arc (the
-        // registry then becomes unreferenced) and await the detached
-        // handle. The sweeper upgrades weakly at its next tick (t=60s
-        // paused), finds the registry gone, and exits — DriverInner is
-        // released with the driver, no immortal task.
         let weak_registry = Arc::downgrade(&drv.inner);
         drop(drv);
         assert!(
@@ -2091,13 +1805,10 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(35), sweeper_handle)
             .await
             .expect("sweeper exits within one tick of the drop")
-            .expect("sweeper task alive"); // JoinHandle<()> resolves with ()
+            .expect("sweeper task alive");
         tracing::debug!("sweeper exited after owner drop");
     }
 
-    /// A live sweeper never exits on its own: without an owner drop the
-    /// handle stays un-terminated (the timeout side of the semantics —
-    /// owners must not fear an eager, self-closing sweeper).
     #[tokio::test(start_paused = true)]
     async fn live_sweeper_keeps_running_until_its_owner_drops() {
         let cfg = DriverConfig::new(
@@ -2109,15 +1820,11 @@ mod tests {
         let drv = spawn_driver(cfg, Arc::new(NullOps));
         let handle = drv.take_sweeper_handle().expect("handle");
 
-        // The driver stays alive: several ticks pass and the sweeper keeps
-        // running (timeout observes it never resolving early).
         let still_running = tokio::time::timeout(Duration::from_secs(90), handle).await;
         assert!(
             still_running.is_err(),
             "a live sweeper must not exit while the driver is alive"
         );
-        // (Consuming the alive handle after timeout is fine: the sweeper
-        // keeps running detached — the registry is still owned by drv.)
         drop(drv);
     }
 }

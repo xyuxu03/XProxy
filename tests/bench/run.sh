@@ -1,17 +1,4 @@
 #!/usr/bin/env bash
-# Real-binary data-path benchmark for XProxy.
-#
-# Usage: tests/bench/run.sh <release-binary> [mode] [hops] [runs] [mib]
-#   mode: tcp (default) | ws
-#   hops: 1 (default) | 2
-#   runs: number of fresh-process runs (default 3)
-#   mib:  payload size per run in MiB (default 64)
-#
-# Spawns hub/edge with fixed loopback ports (override via BENCH_PORT),
-# waits for the control plane to report the SOCKS listener as up (no fixed
-# sleeps), pumps the payload per run, kills every spawned process per run
-# and at exit, and keeps all output artifacts inside a temp dir that is
-# removed on exit.
 set -u
 
 BIN="${1:?usage: run.sh <release-binary> [mode tcp|ws] [hops 1|2] [runs] [mib]}"
@@ -65,9 +52,6 @@ trap 'exit 2' INT TERM
 TFLAG=""
 [ "$MODE" = "ws" ] && TFLAG="--transport ws"
 
-# Any failed run (readiness timeout or pump error) makes the whole
-# benchmark exit nonzero: a release-verification benchmark must not
-# silently succeed.
 failures=0
 
 echo "bench: binary=$BIN mode=$MODE hops=$HOPS runs=$RUNS payload=${MIB}MiB"
@@ -89,7 +73,6 @@ for run in $(seq 1 "$RUNS"); do
         PIDS+=("$!")
     fi
 
-    # Keep the hub's stdin open for the whole run: --stay must not see EOF.
     "$BIN" "${hub_args[@]}" <"$FIFO" >"$TMPDIR_RUN/hub.out" 2>"$TMPDIR_RUN/hub.err" &
     PIDS+=("$!")
     exec 9>"$FIFO"

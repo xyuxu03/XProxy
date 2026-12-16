@@ -1,7 +1,3 @@
-//! WSS loopback with the embedded self-signed certificate: CA verification,
-//! skip-verify, fingerprint pinning, SNI override, mTLS and the decoy HTTP
-//! backend.
-
 use std::time::Duration;
 
 use super::*;
@@ -66,12 +62,10 @@ async fn wss_roundtrip_skip_verify() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Custom CA verification: the embedded CA validates the self-signed server.
 #[tokio::test]
 async fn wss_ca_verification() -> anyhow::Result<()> {
     let addr = spawn_wss_echo().await?;
 
-    // Trusted via the CA bundle.
     let client = wss_client(TlsClientConfig {
         ca_files: vec![fixture("ca-cert.pem")],
         only_custom_ca: true,
@@ -80,16 +74,12 @@ async fn wss_ca_verification() -> anyhow::Result<()> {
     let mut link = client.connect(&addr.to_string()).await?;
     roundtrip(&mut link, b"ca ok").await?;
 
-    // Without any trust anchor (public roots only) the self-signed server
-    // must be rejected.
     let client = wss_client(TlsClientConfig::default())?;
     let err = client.connect(&addr.to_string()).await;
     assert!(err.is_err(), "untrusted self-signed cert must fail");
     Ok(())
 }
 
-/// SHA-256 certificate fingerprint pinning: matching pin works, wrong pin
-/// fails.
 #[tokio::test]
 async fn wss_fingerprint_pinning() -> anyhow::Result<()> {
     let addr = spawn_wss_echo().await?;
@@ -112,7 +102,6 @@ async fn wss_fingerprint_pinning() -> anyhow::Result<()> {
         "wrong fingerprint must fail"
     );
 
-    // Malformed fingerprints are rejected up front.
     let client = wss_client(TlsClientConfig {
         fingerprint: Some("zz".into()),
         ..TlsClientConfig::default()
@@ -121,12 +110,10 @@ async fn wss_fingerprint_pinning() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// SNI override: the verification name can differ from the dial address.
 #[tokio::test]
 async fn wss_sni_override() -> anyhow::Result<()> {
     let addr = spawn_wss_echo().await?;
 
-    // Dial by IP, verify against "localhost" (in the SAN).
     let client = wss_client(TlsClientConfig {
         ca_files: vec![fixture("ca-cert.pem")],
         only_custom_ca: true,
@@ -136,7 +123,6 @@ async fn wss_sni_override() -> anyhow::Result<()> {
     let mut link = client.connect(&addr.to_string()).await?;
     roundtrip(&mut link, b"sni ok").await?;
 
-    // A name not in the SAN must fail.
     let client = wss_client(TlsClientConfig {
         ca_files: vec![fixture("ca-cert.pem")],
         only_custom_ca: true,
@@ -147,7 +133,6 @@ async fn wss_sni_override() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// mTLS: the server requires a client certificate signed by its CA.
 #[tokio::test]
 async fn wss_mtls() -> anyhow::Result<()> {
     let server = TlsServerConfig {
@@ -156,7 +141,6 @@ async fn wss_mtls() -> anyhow::Result<()> {
     };
     let addr = spawn_wss_echo_with(server).await?;
 
-    // With a client certificate the handshake succeeds.
     let client = wss_client(TlsClientConfig {
         skip_verify: true,
         client_cert: Some(fixture("client-cert.pem")),
@@ -166,7 +150,6 @@ async fn wss_mtls() -> anyhow::Result<()> {
     let mut link = client.connect(&addr.to_string()).await?;
     roundtrip(&mut link, b"mtls ok").await?;
 
-    // Without one the server rejects the handshake.
     let client = wss_client(TlsClientConfig {
         skip_verify: true,
         ..TlsClientConfig::default()
@@ -175,8 +158,6 @@ async fn wss_mtls() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Non-Upgrade requests on a WS listener get the decoy HTTP page; real
-/// WebSocket clients are unaffected. No version/health fingerprint leaks.
 #[tokio::test]
 async fn decoy_http_backend() -> anyhow::Result<()> {
     let transport = XT::new(LinkConfig::new(TransportMode::Ws))?;
@@ -191,7 +172,6 @@ async fn decoy_http_backend() -> anyhow::Result<()> {
         }
     });
 
-    // Plain HTTP GET (not an upgrade) → generic 200 page.
     let mut raw = tokio::net::TcpStream::connect(addr).await?;
     raw.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await?;
     let mut buf = Vec::new();
@@ -210,14 +190,11 @@ async fn decoy_http_backend() -> anyhow::Result<()> {
     assert!(!lower.contains("xproxy"), "version fingerprint leaked");
     assert!(!lower.contains("health"), "health endpoint leaked");
 
-    // Meanwhile a real WS client still completes the handshake.
     let mut client = transport.connect(&format!("ws://{addr}/ws")).await?;
     roundtrip(&mut client, b"still websocket").await?;
     Ok(())
 }
 
-/// With the decoy disabled, plain HTTP requests are dropped without any
-/// response at all.
 #[tokio::test]
 async fn decoy_can_be_disabled() -> anyhow::Result<()> {
     let cfg = LinkConfig {
@@ -232,7 +209,7 @@ async fn decoy_can_be_disabled() -> anyhow::Result<()> {
     let addr = listener.local_addr()?;
     tokio::spawn(async move {
         loop {
-            let _ = listener.accept().await; // classify + drop decoys
+            let _ = listener.accept().await;
         }
     });
 
@@ -240,7 +217,6 @@ async fn decoy_can_be_disabled() -> anyhow::Result<()> {
     raw.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await?;
     let mut chunk = [0u8; 64];
     let read = tokio::time::timeout(Duration::from_secs(2), raw.read(&mut chunk)).await;
-    // Connection closes with no HTTP response.
     assert!(matches!(read, Ok(Ok(0)) | Err(_)), "got {read:?}");
     Ok(())
 }

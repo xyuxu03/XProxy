@@ -1,10 +1,3 @@
-//! Shared command executor and CLI option model.
-//!
-//! All three frontends ([`crate::control::frontend`]) drive the same
-//! [`Executor`]. The executor owns no I/O: it validates the parsed [`Command`],
-//! enforces the `--stay` rule for long-lived tunnels in batch mode and forwards
-//! typed arguments to the runtime [`Backend`].
-
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -16,35 +9,21 @@ use crate::control::backend::Backend;
 use crate::control::command::{command_name, parse_line, Command};
 use crate::control::error::{ControlError, ErrorCode};
 
-/// Default `--wait-timeout`.
 pub const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Flags shared by the TTY, script and JSONL frontends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlOptions {
-    /// `-c/--command`: semicolon or newline separated commands.
     pub command: Option<String>,
-    /// `--script`: file containing commands.
     pub script: Option<PathBuf>,
-    /// `--json`: emit JSONL on stdout and human output on stderr.
     pub json: bool,
-    /// `--stay`: keep listeners open after a batch finishes.
     pub stay: bool,
-    /// `--no-banner`: suppress the interactive banner.
     pub no_banner: bool,
-    /// `--wait N`: shorthand `wait N`.
     pub wait: Option<usize>,
-    /// `--wait-timeout`: timeout for the shorthand `wait`.
     pub wait_timeout: Duration,
-    /// `--edge`: shorthand `enter <edge>`.
     pub node: Option<String>,
-    /// `--socks PORT`: shorthand `proxy socks PORT`.
     pub socks: Option<u16>,
-    /// `--forward-local rhost:rport:lport`, expanded to `forward local ...`.
     pub forward_local: Vec<String>,
-    /// `--forward-remote lhost:lport:rport`, expanded to `forward remote ...`.
     pub forward_remote: Vec<String>,
-    /// Set by the batch frontend; enables the `--stay` requirement.
     pub batch: bool,
 }
 
@@ -68,7 +47,6 @@ impl Default for ControlOptions {
 }
 
 impl ControlOptions {
-    /// Whether any agent shorthand flag is present.
     pub fn has_shorthand(&self) -> bool {
         self.wait.is_some()
             || self.node.is_some()
@@ -77,17 +55,14 @@ impl ControlOptions {
             || !self.forward_remote.is_empty()
     }
 
-    /// Whether this invocation is a batch (`-c`, `--script` or shorthand).
     pub fn is_batch(&self) -> bool {
         self.command.is_some() || self.script.is_some() || self.has_shorthand()
     }
 
-    /// Whether the caller asked for the JSONL frontend without a batch.
     pub fn is_jsonl(&self) -> bool {
         self.json && !self.is_batch()
     }
 
-    /// Validate cross-flag constraints. Returns a usage error (exit 2).
     pub fn validate(&self) -> Result<(), ControlError> {
         if self.command.is_some() && self.script.is_some() {
             return Err(ControlError::usage(
@@ -129,8 +104,6 @@ impl ControlOptions {
         Ok(())
     }
 
-    /// Commands generated from shorthand flags, in contract order:
-    /// `wait; topo; enter; proxy socks`.
     pub fn shorthand_commands(&self) -> Vec<String> {
         let mut commands = Vec::new();
         if let Some(wait) = self.wait {
@@ -157,10 +130,6 @@ impl ControlOptions {
         commands
     }
 
-    /// Shorthand commands followed by `-c`/`--script` statements.
-    ///
-    /// Blank lines and `#` comments are dropped. A missing script file is a
-    /// [`ErrorCode::ScriptError`].
     pub fn script_commands(&self) -> Result<Vec<String>, ControlError> {
         let mut commands = self.shorthand_commands();
         let body = match (&self.command, &self.script) {
@@ -183,17 +152,13 @@ impl ControlOptions {
     }
 }
 
-/// Result of executing one command.
 #[derive(Debug, Clone)]
 pub struct CommandOutcome {
-    /// Canonical command name, or empty when the line could not be parsed.
     pub name: String,
-    /// Command payload on success.
     pub result: Result<Value, ControlError>,
 }
 
 impl CommandOutcome {
-    /// Construct a successful outcome.
     pub fn ok(name: &str, data: Value) -> Self {
         Self {
             name: name.to_string(),
@@ -201,7 +166,6 @@ impl CommandOutcome {
         }
     }
 
-    /// Construct a failed outcome.
     pub fn err(name: &str, error: ControlError) -> Self {
         Self {
             name: name.to_string(),
@@ -209,12 +173,10 @@ impl CommandOutcome {
         }
     }
 
-    /// Whether the operation succeeded.
     pub fn is_ok(&self) -> bool {
         self.result.is_ok()
     }
 
-    /// Process exit code for this outcome.
     pub fn exit_code(&self) -> i32 {
         match &self.result {
             Ok(_) => 0,
@@ -223,7 +185,6 @@ impl CommandOutcome {
     }
 }
 
-/// Executes parsed commands against a runtime backend.
 pub struct Executor<B: Backend> {
     backend: Arc<B>,
     options: ControlOptions,
@@ -231,7 +192,6 @@ pub struct Executor<B: Backend> {
 }
 
 impl<B: Backend> Executor<B> {
-    /// Create an executor. `options.batch` is set by the batch frontend.
     pub fn new(backend: Arc<B>, options: ControlOptions) -> Self {
         Self {
             backend,
@@ -240,22 +200,18 @@ impl<B: Backend> Executor<B> {
         }
     }
 
-    /// Runtime backend.
     pub fn backend(&self) -> &B {
         &self.backend
     }
 
-    /// Active options.
     pub fn options(&self) -> &ControlOptions {
         &self.options
     }
 
-    /// Whether an `exit` command was executed.
     pub fn exit_requested(&self) -> bool {
         self.exit.load(Ordering::SeqCst)
     }
 
-    /// Parse and execute one raw line.
     pub async fn execute_line(&self, line: &str) -> CommandOutcome {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -267,7 +223,6 @@ impl<B: Backend> Executor<B> {
         }
     }
 
-    /// Execute an already-parsed command.
     pub async fn execute(&self, command: Command) -> CommandOutcome {
         let name = command.name();
         if command.is_long_lived() && self.options.batch && !self.options.stay {
@@ -329,7 +284,6 @@ impl<B: Backend> Executor<B> {
     }
 }
 
-/// The v3 interactive command reference printed by `help`.
 pub fn usage_text() -> String {
     r#"  help                                     Show this help.
   exit                                     Exit the control loop.

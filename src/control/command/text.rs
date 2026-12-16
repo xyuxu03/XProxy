@@ -1,5 +1,3 @@
-//! Text command-line parsing.
-
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -10,7 +8,6 @@ use crate::control::error::ControlError;
 use super::lexer::split_fields;
 use super::model::{Command, LabelOp, NodeRef, SshAuth, DEFAULT_WAIT_SECONDS};
 
-/// Parse one logical command line.
 pub fn parse_line(line: &str) -> Result<Command, ControlError> {
     if let Some(command) = parse_exec_line(line) {
         return command;
@@ -19,7 +16,6 @@ pub fn parse_line(line: &str) -> Result<Command, ControlError> {
     parse_fields(&fields)
 }
 
-/// Preserve the raw shell snippet after the `exec` word.
 fn parse_exec_line(line: &str) -> Option<Result<Command, ControlError>> {
     let rest = line.trim_start().strip_prefix("exec")?;
     if let Some(first) = rest.chars().next() {
@@ -36,10 +32,6 @@ fn parse_exec_line(line: &str) -> Option<Result<Command, ControlError>> {
     }))
 }
 
-/// Best-effort canonical command name for a raw line.
-///
-/// Used to populate `cmd` in an error result when parsing itself failed, so the
-/// consumer still learns which command was rejected.
 pub fn command_name(line: &str) -> String {
     match split_fields(line) {
         Ok(fields) if !fields.is_empty() => split_command(&fields).0,
@@ -47,8 +39,6 @@ pub fn command_name(line: &str) -> String {
     }
 }
 
-/// Parse already-split fields. The first word (or two for `proxy`/`forward`/
-/// `file`/`tunnel`) is the command name.
 pub fn parse_fields(fields: &[String]) -> Result<Command, ControlError> {
     if fields.is_empty() {
         return Err(ControlError::usage("empty command"));
@@ -79,9 +69,7 @@ pub fn parse_fields(fields: &[String]) -> Result<Command, ControlError> {
     }
 }
 
-/// Split a field vector into its canonical command name and remaining args.
 fn split_command(fields: &[String]) -> (String, &[String]) {
-    // `topology` is a compatibility alias for the canonical `topo` name.
     let head = match fields[0].as_str() {
         "topology" => "topo",
         other => other,
@@ -117,7 +105,6 @@ fn arity(name: &str, args: &[String], expected: usize, usage: &str) -> Result<()
     }
 }
 
-/// Parse a 1..=65535 TCP port.
 pub fn parse_port(raw: &str) -> Result<u16, ControlError> {
     let port = raw
         .parse::<u16>()
@@ -143,7 +130,6 @@ pub(super) fn parse_node(raw: &str) -> Result<NodeRef, ControlError> {
     Ok(NodeRef::Id(raw.to_string()))
 }
 
-/// Parse `port` or `host:port` into a socket address (loopback when no host).
 pub(super) fn parse_listen(raw: &str) -> Result<SocketAddr, ControlError> {
     if let Ok(addr) = SocketAddr::from_str(raw) {
         return Ok(addr);
@@ -261,7 +247,6 @@ fn parse_ssh_target(raw: &str) -> Result<(String, String, u16), ControlError> {
     if target.is_empty() {
         return Err(ControlError::usage("ssh target host must not be empty"));
     }
-    // Bracketed IPv6: [::1]:22
     if let Some(rest) = target.strip_prefix('[') {
         if let Some((host, tail)) = rest.split_once(']') {
             let port = match tail.strip_prefix(':') {
@@ -463,11 +448,6 @@ mod tests {
         }
     }
 
-    /// The preserved snippets run through the real Unix shell: the parse
-    /// layer must hand the operator's text to `/bin/sh -c` byte-for-byte.
-    /// (Windows runs a different shell — these POSIX snippets are not
-    /// expected to behave there and the Windows path exits the parse
-    /// layer unchanged; see the lexer tests for the Windows grammar.)
     #[cfg(unix)]
     #[test]
     fn parsed_snippets_execute_via_bin_sh() {
@@ -478,9 +458,6 @@ mod tests {
         assert_eq!(run_shell("printf '%s\\n' one | tr a-z A-Z"), "ONE\n");
     }
 
-    /// Windows paths reach the command model unchanged: drive letters,
-    /// UNC roots and quoted paths with spaces parse into `PathBuf`s
-    /// byte-for-byte (both file targets and the ssh key material).
     #[cfg(windows)]
     #[test]
     fn windows_paths_parse_into_commands() {

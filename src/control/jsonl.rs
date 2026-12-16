@@ -1,17 +1,3 @@
-//! JSONL wire format for agent frontends.
-//!
-//! One JSON object per line. The protocol version is `1`; every message carries
-//! `v` so a future v2 can be negotiated. Field order in examples is
-//! `v,id,type,cmd,args/ok,data,error`, which is what serde emits.
-//!
-//! ```text
-//! request  {"v":1,"id":"a1","type":"request","cmd":"proxy socks","args":{...}}
-//! result   {"v":1,"id":"a1","type":"result","cmd":"proxy socks","ok":true,"data":{...}}
-//! event    {"v":1,"type":"event","event":"edge.online","data":{...}}
-//! ```
-//!
-//! With `--json`, stdout carries JSONL only; human output and logs go to stderr.
-
 use std::io::{self, Write};
 
 use serde::{Deserialize, Serialize};
@@ -19,69 +5,47 @@ use serde_json::Value;
 
 use crate::control::error::ControlError;
 
-/// Protocol version written to `v`.
 pub const PROTOCOL_VERSION: u8 = 1;
 
-/// Serialized `type: "event"` line.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct EventLine<'a> {
-    /// Protocol version.
     pub v: u8,
-    /// Always `"event"`.
     pub r#type: &'static str,
-    /// Event name, e.g. `hello`, `ready`, `edge.online`.
     pub event: &'a str,
-    /// Optional payload.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
 }
 
-/// Serialized `type: "result"` line.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ResultLine<'a> {
-    /// Protocol version.
     pub v: u8,
-    /// Correlation id from the request (or a generated one).
     pub id: &'a str,
-    /// Always `"result"`.
     pub r#type: &'static str,
-    /// Canonical command name.
     pub cmd: &'a str,
-    /// Whether the operation really succeeded.
     pub ok: bool,
-    /// Command payload on success.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<&'a Value>,
-    /// Failure details on error.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<&'a ControlError>,
 }
 
-/// Deserialized `type: "request"` line.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq, Default)]
 pub struct RequestLine {
-    /// Protocol version. Defaults to 1 for hand-written scripts.
     #[serde(default)]
     pub v: u8,
-    /// Correlation id echoed in the result.
     #[serde(default)]
     pub id: String,
-    /// Must be `"request"` when present.
     #[serde(default, rename = "type")]
     pub kind: Option<String>,
-    /// Canonical command name.
     #[serde(default)]
     pub cmd: String,
-    /// Structured arguments (object, array or scalar).
     #[serde(default)]
     pub args: Value,
-    /// Escape hatch: a raw command line, equivalent to the TTY grammar.
     #[serde(default)]
     pub line: Option<String>,
 }
 
 impl EventLine<'static> {
-    /// Startup greeting. Emitted before any request is read.
     pub fn hello(version: &str) -> Self {
         Self {
             v: PROTOCOL_VERSION,
@@ -96,7 +60,6 @@ impl EventLine<'static> {
     }
 }
 
-/// Listener-readiness event. Emitted once every requested listener is up.
 pub fn ready(listen: &str) -> EventLine<'static> {
     EventLine {
         v: PROTOCOL_VERSION,
@@ -106,7 +69,6 @@ pub fn ready(listen: &str) -> EventLine<'static> {
     }
 }
 
-/// Edge lifecycle event.
 pub fn node_event(event: &'static str, node: u32, addr: &str) -> EventLine<'static> {
     EventLine {
         v: PROTOCOL_VERSION,
@@ -116,7 +78,6 @@ pub fn node_event(event: &'static str, node: u32, addr: &str) -> EventLine<'stat
     }
 }
 
-/// All command names advertised in the `hello` event.
 pub const COMMAND_NAMES: &[&str] = &[
     "topo",
     "topology",
@@ -140,19 +101,16 @@ pub const COMMAND_NAMES: &[&str] = &[
     "exit",
 ];
 
-/// Write one JSONL value and flush so consumers see it immediately.
 pub fn write_line<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
     serde_json::to_writer(&mut *writer, value).map_err(io::Error::other)?;
     writer.write_all(b"\n")?;
     writer.flush()
 }
 
-/// Write an event line.
 pub fn write_event<W: Write>(writer: &mut W, event: &EventLine<'_>) -> io::Result<()> {
     write_line(writer, event)
 }
 
-/// Write a successful result.
 pub fn write_ok<W: Write>(writer: &mut W, id: &str, cmd: &str, data: &Value) -> io::Result<()> {
     write_line(
         writer,
@@ -168,7 +126,6 @@ pub fn write_ok<W: Write>(writer: &mut W, id: &str, cmd: &str, data: &Value) -> 
     )
 }
 
-/// Write a failed result.
 pub fn write_err<W: Write>(
     writer: &mut W,
     id: &str,

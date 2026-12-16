@@ -1,23 +1,8 @@
-# Release verification for the Windows artifact (release hygiene).
-#
-# Runs on the build host (windows-latest): the binary is executed for
-# its version, audited for dynamically linked VC++ runtime DLLs, and
-# scanned byte-precisely for the checkout and cargo-home paths that the
-# build remaps away. Fails closed: any missing tool or unexpected result
-# is a packaging failure, never a warning.
-#
-# Usage (see .github/workflows/release.yml):
-#   pwsh -NoProfile -File scripts/release-check-windows.ps1 `
-#     -Binary target/x86_64-pc-windows-msvc/release/xproxy.exe `
-#     -ExpectedVersion 3.0.0 `
-#     -RepoRoot D:\a\xproxy\xproxy `
-#     -CargoHome C:\Users\runneradmin\.cargo
 
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)] [string]$Binary,
     [Parameter(Mandatory = $true)] [string]$ExpectedVersion,
-    # Windows-native (backslash) forms of the roots remapped at build time.
     [Parameter(Mandatory = $true)] [string]$RepoRoot,
     [Parameter(Mandatory = $true)] [string]$CargoHome
 )
@@ -33,9 +18,6 @@ function Pass([string]$Message) {
     Write-Host "PASS: $Message"
 }
 
-# ---------------------------------------------------------------------------
-# 1) A non-empty PE image.
-# ---------------------------------------------------------------------------
 if (-not (Test-Path -LiteralPath $Binary)) {
     Fail "artifact missing: $Binary"
 }
@@ -58,25 +40,16 @@ finally {
 }
 Pass "artifact is a non-empty PE image ($($item.Length) bytes)"
 
-# ---------------------------------------------------------------------------
-# 2) The real binary answers the version request exactly.
-# ---------------------------------------------------------------------------
 $versionOutput = (& $item.FullName version 2>&1 | Out-String).Trim()
 if ($LASTEXITCODE -ne 0) {
     Fail "xproxy version exited with ${LASTEXITCODE}: $versionOutput"
 }
-$expected = "xproxy $ExpectedVersion"
+$expected = "XProxy $ExpectedVersion · Tree-shaped multi-hop proxy · by Xyuxu"
 if ($versionOutput -ne $expected) {
     Fail "version output '$versionOutput' != '$expected'"
 }
 Pass $versionOutput
 
-# ---------------------------------------------------------------------------
-# 3) CRT audit: the artifact is crt-static, so it must not import the
-#    dynamically linked VC++ runtime (VCRUNTIME/MSVCP/MSVCR). Ordinary
-#    Windows system DLLs stay allowed — this check proves the static CRT,
-#    not a zero-dependency binary.
-# ---------------------------------------------------------------------------
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 if (-not (Test-Path -LiteralPath $vswhere)) {
     Fail 'vswhere.exe not found; cannot locate dumpbin for the CRT audit'
@@ -107,16 +80,7 @@ if ($forbidden) {
 Write-Host "     imports: $($imports -join ', ')"
 Pass "no dynamic VC++ runtime among $($imports.Count) imports"
 
-# ---------------------------------------------------------------------------
-# 4) Path hygiene: a byte-exact scan (no regular expressions and no
-#    newline-aware text grep) for the raw checkout and cargo-home roots.
-#    The build remaps both away; leftovers would identify the build
-#    machine the way a leaked /home/<user> would on Linux.
-# ---------------------------------------------------------------------------
 $bytes = [IO.File]::ReadAllBytes($item.FullName)
-# ISO-8859-1 maps every byte to exactly one code point, so containment
-# below compares the raw bytes: an ASCII path can hide nowhere, and no
-# decoding or newline handling can soften the match.
 $blob = [Text.Encoding]::GetEncoding('ISO-8859-1').GetString($bytes)
 foreach ($root in @($RepoRoot, $CargoHome)) {
     if ($root -and $blob.Contains($root)) {

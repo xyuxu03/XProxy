@@ -1,18 +1,3 @@
-//! Hub runtime and the frozen public entry points (design-v3 §3).
-//!
-//! ```rust,ignore
-//! let code = xproxy::hub::run(xproxy::hub::HubConfig {
-//!     listen: Some("0.0.0.0:9999".into()),
-//!     connect: None,
-//!     passwd: Some("secret".into()),
-//! }).await;
-//! ```
-//!
-//! [`run_control`] starts the live driver/runtime/listeners and drives the
-//! control frontends through [`HubBackend`]; it does not install a signal
-//! guard. [`run`] is the library convenience wrapper that uses default
-//! [`ControlOptions`] and owns the single shutdown guard.
-
 pub mod backend;
 pub mod runtime;
 
@@ -41,23 +26,15 @@ use crate::transport::{
     LinkConfig, LinkEvent, RetryPolicy, Supervisor, Transport, TransportMode, XT,
 };
 
-/// Hub startup configuration (frozen contract).
 #[derive(ClapArgs, Debug, Clone, Default)]
 pub struct HubConfig {
-    /// Listen address for incoming edges, e.g. 0.0.0.0:9999.
     pub listen: Option<String>,
-    /// Connect to an edge listener instead of listening.
     pub connect: Option<String>,
-    /// Shared password for per-hop Noise authentication.
     pub passwd: Option<String>,
-    /// Transport selection for every link. TCP by default; WS/WSS and the
-    /// connection tunables are wired through the same code path.
     #[clap(skip)]
     pub transport: LinkConfig,
 }
 
-/// Old-style exponential backoff preserved from the interim dial supervisor:
-/// deterministic (no jitter), unbounded retries.
 const RECONNECT_POLICY: fn(Duration) -> RetryPolicy = |max_backoff| RetryPolicy {
     initial: Duration::from_millis(500),
     max: max_backoff,
@@ -66,16 +43,12 @@ const RECONNECT_POLICY: fn(Duration) -> RetryPolicy = |max_backoff| RetryPolicy 
     max_attempts: None,
 };
 
-/// Effective reconnect policy: an explicit CLI/library policy wins; otherwise
-/// preserve the historical hub fallback (10s ceiling).
 fn retry_policy_for(cfg: &LinkConfig) -> RetryPolicy {
     cfg.retry
         .clone()
         .unwrap_or_else(|| RECONNECT_POLICY(Duration::from_secs(10)))
 }
 
-/// Driver config with Noise framing consistent with the transport mode: TCP
-/// links carry the u16 length prefix, WS/WSS links are message-framed.
 fn driver_config(
     id: crate::core::PeerId,
     role: crate::core::Role,
@@ -94,10 +67,6 @@ fn driver_config(
     cfg
 }
 
-/// Replace the interim dial supervisor with the reviewed transport supervisor:
-/// `Up` attaches the link to the driver, `Down` relies on the real
-/// PeerSession teardown (the transport liveness watch flips when the session
-/// drops its io halves), `Retrying`/`GaveUp` surface the reconnect policy.
 fn spawn_supervised_dial(
     transport: Arc<XT>,
     addr: String,
@@ -144,10 +113,6 @@ fn spawn_supervised_dial(
     })
 }
 
-/// Start the hub runtime and run the control frontend selected by `options`.
-///
-/// The caller owns shutdown: this function installs no signal guard, so
-/// `main` can wrap it exactly once for TTY, batch and JSONL alike.
 pub async fn run_control(cfg: HubConfig, options: ControlOptions) -> i32 {
     let runtime = match start_runtime(cfg).await {
         Ok(runtime) => runtime,
@@ -156,8 +121,6 @@ pub async fn run_control(cfg: HubConfig, options: ControlOptions) -> i32 {
     crate::control::run(options, HubBackend::new(runtime)).await
 }
 
-/// Run the hub until the platform shutdown wait fires; returns the process
-/// exit code (130 interrupt-style / 143 terminate-style).
 pub async fn run(cfg: HubConfig) -> i32 {
     run_guarded(run_control(cfg, ControlOptions::default())).await
 }
@@ -167,11 +130,6 @@ async fn start_runtime(cfg: HubConfig) -> Result<Arc<HubRuntime>, i32> {
         eprintln!("[-] either --listen or --connect is required");
         return Err(crate::core::exit::USAGE);
     }
-    // Credential gate BEFORE any listener or outbound connection is
-    // opened (and before the driver or transport exist: there is nothing
-    // to clean up behind this check). Hub links authenticate through a
-    // Noise PSK derived from --passwd, so a missing, empty or
-    // whitespace-only password is a startup usage error — not a warning.
     let passwd = match cfg.passwd.clone() {
         Some(passwd) if !passwd.trim().is_empty() => passwd,
         _ => {
@@ -208,7 +166,6 @@ async fn start_runtime(cfg: HubConfig) -> Result<Arc<HubRuntime>, i32> {
     );
     let runtime = Arc::new(HubRuntime::new(Arc::clone(&driver), &slot));
 
-    // Link listeners.
     if let Some(listen) = cfg.listen.clone() {
         let listener = match transport.bind(&listen).await {
             Ok(l) => l,
@@ -242,7 +199,6 @@ async fn start_runtime(cfg: HubConfig) -> Result<Arc<HubRuntime>, i32> {
         });
     }
 
-    // Outbound dial supervisor (hub -> edge listener).
     if let Some(connect) = cfg.connect.clone() {
         spawn_supervised_dial(
             transport,
@@ -256,11 +212,6 @@ async fn start_runtime(cfg: HubConfig) -> Result<Arc<HubRuntime>, i32> {
     Ok(runtime)
 }
 
-/// Race a runtime future against the platform shutdown wait and map the
-/// exit codes (130 interrupt-style / 143 terminate-style, design-v3 §5).
-///
-/// If the shutdown listeners cannot be installed the runtime runs
-/// unguarded, exactly as before.
 async fn run_guarded<F: Future<Output = i32>>(future: F) -> i32 {
     let mut shutdown = match crate::platform::signal::Shutdown::install() {
         Ok(shutdown) => shutdown,
@@ -282,27 +233,16 @@ fn init_tracing() {
         .try_init();
 }
 
-/// Startup credential-gate coverage: unusable passwords must reject with
-/// the usage exit BEFORE any listener or outbound connection is opened,
-/// and a valid password must pass the gate byte-identically so startup
-/// proceeds unchanged.
 #[cfg(test)]
 mod credential_gate_tests {
     use super::*;
 
-    /// A port deliberately kept bound by a probe listener: if startup ever
-    /// reached the listener stage, `bind` would fail with a transport
-    /// error — distinguishing "rejected at the gate" (usage) from "did
-    /// real socket work".
     fn taken_port() -> (std::net::TcpListener, String) {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe listener");
         let port = probe.local_addr().expect("local addr").port();
         (probe, format!("127.0.0.1:{port}"))
     }
 
-    /// Missing, empty and whitespace-only passwords are all usage errors
-    /// (exit 2). The taken listen port proves the gate fires first: had
-    /// startup proceeded, the bind would have failed with exit 6 instead.
     #[tokio::test]
     async fn unusable_passwd_rejects_startup_before_any_listener() {
         for bad in [None, Some(String::new()), Some("   \t  ".into())] {
@@ -327,11 +267,6 @@ mod credential_gate_tests {
         }
     }
 
-    /// The valid case: the gate accepts the password (including
-    /// deliberately-spaced ones — only whitespace-only is rejected) and
-    /// startup proceeds to real listener work, observable as the probe
-    /// port refusing the bind with a transport exit instead of the usage
-    /// exit.
     #[tokio::test]
     async fn valid_passwd_passes_the_gate_and_startup_proceeds() {
         let (_probe, listen) = taken_port();

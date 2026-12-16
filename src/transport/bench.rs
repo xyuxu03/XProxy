@@ -1,13 +1,3 @@
-//! Raw link throughput benchmarks (ignored by default).
-//!
-//! Run with:
-//! ```text
-//! cargo test --release --lib transport::bench -- --ignored --nocapture
-//! ```
-//!
-//! Each bench drives `payload_mib` through a loopback link and back
-//! (echo server) and prints MiB/s.
-
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,8 +11,6 @@ const CHUNK: usize = 64 * 1024;
 
 fn bench_cfg(mode: TransportMode) -> LinkConfig {
     let mut cfg = LinkConfig::new(mode);
-    // Realistic socket hygiene; keep buffers big so we measure the link,
-    // not the allocator.
     cfg.keepalive = Some(Duration::from_secs(30));
     cfg
 }

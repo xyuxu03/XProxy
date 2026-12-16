@@ -1,5 +1,3 @@
-//! TCP dial/accept with socket-level hardening.
-
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -9,13 +7,11 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::transport::config::LinkConfig;
 
-/// Apply nodelay + keepalive to a connected socket (both sides of a link).
 pub(crate) fn configure(stream: &TcpStream, cfg: &LinkConfig) -> std::io::Result<()> {
     let sock = SockRef::from(stream);
     sock.set_tcp_nodelay(true)?;
     if let Some(interval) = cfg.keepalive {
         let mut ka = TcpKeepalive::new().with_time(interval);
-        // Probe roughly twice per keepalive window.
         let probe = interval / 2;
         if probe > Duration::ZERO {
             ka = ka.with_interval(probe);
@@ -29,7 +25,6 @@ pub(crate) fn configure(stream: &TcpStream, cfg: &LinkConfig) -> std::io::Result
     Ok(())
 }
 
-/// Bind a listener; SO_REUSEADDR is tokio's default, matching the Go build.
 pub(crate) async fn bind(addr: &str) -> anyhow::Result<TcpListener> {
     let listener = TcpListener::bind(addr)
         .await
@@ -37,7 +32,6 @@ pub(crate) async fn bind(addr: &str) -> anyhow::Result<TcpListener> {
     Ok(listener)
 }
 
-/// Parse a bare `host:port` dial target (`[v6]:port` supported).
 pub(crate) fn parse_host_port(addr: &str) -> anyhow::Result<(String, u16)> {
     let (host, port) = if let Some(stripped) = addr.strip_prefix('[') {
         let close = stripped
@@ -61,9 +55,6 @@ pub(crate) fn parse_host_port(addr: &str) -> anyhow::Result<(String, u16)> {
     Ok((host, port))
 }
 
-/// Dial with resolution across all candidate addresses, connect timeout,
-/// nodelay and keepalive. Optionally tunneled through the configured proxy.
-/// The result is the transport's boxed IO (TLS/WS layer on top).
 pub(crate) async fn dial(
     host: &str,
     port: u16,

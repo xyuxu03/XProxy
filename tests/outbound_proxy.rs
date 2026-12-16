@@ -1,9 +1,3 @@
-//! End-to-end coverage for the CLI `--proxy` flag on real hub/edge binaries.
-//!
-//! The listener side never binds the fake dial target; the proxy maps that
-//! target to the real peer. A direct dial therefore cannot succeed, and the
-//! recorded CONNECT target proves the proxy path was used.
-
 mod common;
 
 use std::net::SocketAddr;
@@ -352,7 +346,6 @@ async fn hub_dials_edge_through_http_connect_proxy() {
     let expected_body = format!("xproxy-outbound-http-{}", std::process::id());
     let (target_port, server) = spawn_http_target(expected_body.clone()).await;
 
-    // Keep the real target bound first so the fake closed port cannot collide.
     let ports = free_ports(3);
     let fake_target = format!("127.0.0.1:{}", ports[0]);
     let edge_addr = format!("127.0.0.1:{}", ports[1]);

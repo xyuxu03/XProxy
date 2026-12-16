@@ -1,8 +1,3 @@
-//! In-crate test scaffolding shared by the hub runtime test modules: a
-//! production hub driver + runtime with one *manually driven* executor
-//! link (a raw `PeerSession` the test controls), attached through the
-//! real `NodeDriver::attach` path.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,19 +31,13 @@ pub fn hello(label: Option<&str>, role: Role) -> Hello {
     }
 }
 
-/// A booted hub runtime plus the manually driven executor link.
 pub struct HubLink {
     pub rt: Arc<HubRuntime>,
-    /// The registry row of the attached executor (as `rearm`/ops see it).
     pub record: NodeRecord,
-    /// Raw executor-side session the test drives.
     pub session: PeerSession,
-    /// Executor-side control envelopes (Open/Ping/Close...) for the service
-    /// loop each test implements.
     pub inc_rx: mpsc::Receiver<Incoming>,
 }
 
-/// Boot the hub and attach a gated executor link advertising `label`.
 pub async fn boot_with_executor(label: &str) -> HubLink {
     let hub_id = PeerId::generate().unwrap();
     let (ops, slot) = HubNodeOps::new();
@@ -73,12 +62,11 @@ pub async fn boot_with_executor(label: &str) -> HubLink {
             inc_tx,
             down_tx,
         ),
-        driver.attach(hub_io, /*dialed=*/ true),
+        driver.attach(hub_io, true),
     );
     let session = session_res.expect("executor session");
     attach_res.expect("hub attached the executor link");
 
-    // attach awaits the on_link_up hook, so the registry row exists now.
     let records = rt.node_records().await;
     let record = records
         .iter()

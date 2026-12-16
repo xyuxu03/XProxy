@@ -1,36 +1,18 @@
-//! Error taxonomy and exit codes (design-v3 §5).
-//!
-//! The mapping is contractual: `Error::exit_code()` is what `hub::run` /
-//! `edge::run` return and what `main` turns into the process exit status.
-
 use thiserror::Error;
 
-/// Contractual process exit codes.
 pub mod exit {
-    /// Success.
     pub const OK: i32 = 0;
-    /// Runtime / IO error.
     pub const IO: i32 = 1;
-    /// Usage or script error.
     pub const USAGE: i32 = 2;
-    /// Authentication or handshake failure.
     pub const AUTH: i32 = 3;
-    /// Timeout.
     pub const TIMEOUT: i32 = 4;
-    /// Protocol version mismatch.
     pub const VERSION: i32 = 5;
-    /// Transport dial/listen failure.
     pub const TRANSPORT: i32 = 6;
-    /// Node or tunnel does not exist / is offline.
     pub const NODE_GONE: i32 = 7;
-    /// Received SIGINT.
     pub const SIGINT: i32 = 130;
-    /// Received SIGTERM.
     pub const SIGTERM: i32 = 143;
 }
 
-/// Core error type. Every failure that can surface to the CLI must map onto
-/// one of the exit codes above.
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("usage error: {0}")]
@@ -65,7 +47,6 @@ pub enum Error {
 }
 
 impl Error {
-    /// Map this error onto the contractual exit code.
     pub fn exit_code(&self) -> i32 {
         match self {
             Error::Usage(_) => exit::USAGE,
@@ -81,8 +62,6 @@ impl Error {
         }
     }
 
-    /// Short machine-readable kind, used by the JSONL control plane
-    /// (`{"error":{"code":...}}`).
     pub fn kind(&self) -> &'static str {
         match self {
             Error::Usage(_) => "usage",
@@ -100,7 +79,6 @@ impl Error {
 }
 
 impl Error {
-    /// Build a protocol error (convenience for wire code).
     pub fn protocol(msg: impl Into<String>) -> Self {
         Error::Protocol(msg.into())
     }

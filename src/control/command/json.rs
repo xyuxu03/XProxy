@@ -1,5 +1,3 @@
-//! JSONL argument-object mapping onto the command model.
-
 use serde_json::Value;
 
 use crate::control::error::ControlError;
@@ -8,10 +6,6 @@ use super::model::Command;
 use super::text::{parse_fields, parse_listen, parse_node};
 
 impl Command {
-    /// Build a command from a JSONL `cmd` string and its `args` value.
-    ///
-    /// `args` may be an object (the documented form), an array of positional
-    /// strings, a scalar, or `null`.
     pub fn from_json(cmd: &str, args: &Value) -> Result<Command, ControlError> {
         let name = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
         if name == "exec" {
@@ -97,7 +91,6 @@ fn exec_usage() -> ControlError {
     )
 }
 
-/// Quote one argv entry so `/bin/sh -c` receives it exactly.
 fn shell_quote(argument: &str) -> String {
     let mut quoted = String::with_capacity(argument.len() + 2);
     quoted.push('\'');
@@ -305,13 +298,6 @@ mod tests {
             }
         );
 
-        // JSON argv lists keep the frozen POSIX quoting contract: every
-        // element is single-quoted for `/bin/sh -c`, regardless of which
-        // platform parses the request. Re-quoting for another shell
-        // (cmd.exe) cannot be decided at parse time — the executing
-        // edge's platform is a wire-level property — so this round
-        // leaves the frozen contract exactly as it is rather than
-        // silently changing its meaning.
         let argv = Command::from_json("exec", &serde_json::json!(["printf", "%s", "a b"])).unwrap();
         assert_eq!(
             argv,
@@ -331,8 +317,6 @@ mod tests {
         }
     }
 
-    /// The preserved snippets and the POSIX-quoted argv form must survive
-    /// a real `/bin/sh -c` round trip (Unix shell semantics).
     #[cfg(unix)]
     #[test]
     fn json_exec_snippets_execute_via_bin_sh() {

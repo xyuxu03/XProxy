@@ -1,25 +1,7 @@
-//! CBOR control messages (design-v3 §4.3).
-//!
-//! Wire format for every message that travels on the yamux control stream:
-//!
-//! ```text
-//! [u16 len][CBOR Envelope]
-//! Envelope { dst: Dest, req: SessId, msg: ControlMsg }
-//! ```
-//!
-//! `dst` drives multi-hop routing; `req` is the correlation id assigned by
-//! the request source (relays translate it per link). Open/OpenAck carry
-//! `req_id`/`stream_id` in their *payloads* as the contract requires; the
-//! same value doubles as the supervised session id in the session tables.
-//!
-//! Data streams prepend a 9-byte CBOR tag ([0x1b, req_be_u64]); the reserved
-//! tag 0 marks the control stream (the "stream 0" of design-v3 §2).
-
 use serde::{Deserialize, Serialize};
 
 use crate::core::{PeerId, Role, SessId, Sync};
 
-/// Handshake + capability message (design-v3 §4.1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     pub version: String,
@@ -29,8 +11,6 @@ pub struct Hello {
     pub capabilities: Vec<String>,
 }
 
-/// Hello capability: stable node label (survives peer-id-changing restarts,
-/// used for tunnel re-attachment).
 pub const CAP_LABEL: &str = "label=";
 
 impl Hello {
@@ -41,23 +21,14 @@ impl Hello {
     }
 }
 
-/// What kind of data stream an `Open` establishes (design-v3 §4.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamKind {
-    /// Connect to a raw TCP target (`host:port`).
     Connect,
-    /// Bind a forward-remote listener; `target` is JSON
-    /// `{"bind":"addr","back":"addr"}`.
     Listen,
-    /// Edge→hub request to dial back a `forward remote` target
-    /// (`host:port`); the hub then opens the data stream.
     DialBack,
-    /// Run a command through `/bin/sh -c`; `target` is the command line.
     Exec,
-    /// Push a file to the node; `target` is `{"path":"...","size":N}` (JSON).
     FilePush,
-    /// Pull a file from the node; `target` is `{"path":"..."}` (JSON).
     FilePull,
 }
 
@@ -74,7 +45,6 @@ impl StreamKind {
     }
 }
 
-/// `Open{req_id, kind, target}` — request to establish a data session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Open {
     pub req: SessId,
@@ -82,10 +52,6 @@ pub struct Open {
     pub target: String,
 }
 
-/// `OpenAck{req_id, stream_id, ok, error}` — response to an Open.
-///
-/// `stream_id` equals `req` (one id space; design-v3 §7.3 and §7.4) and names
-/// the data session for later `Close{stream_id}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenAck {
     pub req: SessId,
@@ -95,7 +61,6 @@ pub struct OpenAck {
     pub error: Option<String>,
 }
 
-/// `Close{stream_id, reason}` — explicitly destroy a remote session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Close {
     pub stream_id: SessId,
@@ -103,22 +68,10 @@ pub struct Close {
     pub reason: String,
 }
 
-// --- FilePush completion receipt ---------------------------------------------
-//
-// A FilePush data stream is full-duplex: the hub sends the payload on its
-// write half, and after the sink finishes (validated size + flushed +
-// synced) the edge answers with a bounded, self-delimiting receipt on the
-// same stream. Byte-counted, never EOF-delimited: the hub MUST NOT depend
-// on relay half-close propagation to know the receipt is complete.
-
-/// Receipt frame magic.
 pub const PUSH_RECEIPT_MAGIC: [u8; 4] = *b"XPR1";
-/// Fixed header: magic(4) + ok(1) + received(8) + err_len(2).
 pub const PUSH_RECEIPT_HDR: usize = 15;
-/// Upper bound for receipt error text — keeps the frame bounded.
 pub const PUSH_RECEIPT_ERR_MAX: usize = 255;
 
-/// decoded completion receipt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushReceipt {
     pub ok: bool,
@@ -126,7 +79,6 @@ pub struct PushReceipt {
     pub error: String,
 }
 
-/// Encode a receipt frame: fixed header + (bounded) error text.
 pub fn encode_push_receipt(ok: bool, received: u64, error: &str) -> Vec<u8> {
     let err: Vec<u8> = error
         .as_bytes()
@@ -143,7 +95,6 @@ pub fn encode_push_receipt(ok: bool, received: u64, error: &str) -> Vec<u8> {
     out
 }
 
-/// Decode a receipt from a full frame (header + error text).
 pub fn decode_push_receipt(frame: &[u8]) -> Result<PushReceipt, crate::core::Error> {
     use crate::core::Error;
     if frame.len() < PUSH_RECEIPT_HDR {
@@ -172,8 +123,6 @@ pub fn decode_push_receipt(frame: &[u8]) -> Result<PushReceipt, crate::core::Err
     })
 }
 
-/// Exact total frame length implied by a header (used to read precisely the
-/// header + error text without waiting for EOF).
 pub fn push_receipt_frame_len(
     header: &[u8; PUSH_RECEIPT_HDR],
 ) -> Result<usize, crate::core::Error> {
@@ -184,7 +133,6 @@ pub fn push_receipt_frame_len(
     Ok(PUSH_RECEIPT_HDR + err_len)
 }
 
-/// Control message union (design-v3 §4.3).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlMsg {
@@ -197,19 +145,14 @@ pub enum ControlMsg {
     Close(Close),
 }
 
-/// Where a control message is headed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Dest {
-    /// The immediate peer on this link (`Session::rpc`).
     Near,
-    /// A specific node by id; relays forward hop by hop.
     Node(PeerId),
-    /// Apply locally and forward to every downstream link (Sync floods).
     Flood,
 }
 
-/// Link-level frame for the control stream.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
     pub dst: Dest,
@@ -217,26 +160,22 @@ pub struct Envelope {
     pub msg: ControlMsg,
 }
 
-/// 9-byte CBOR stream tag: [0x1b, req u64 big-endian]. Tag `req == 0` marks
-/// the control stream (`ReqId(0)` is never allocated to data sessions).
 pub const CONTROL_TAG: SessId = SessId(0);
 
 pub fn encode_tag(req: SessId) -> [u8; 9] {
     let mut buf = [0u8; 9];
-    buf[0] = 0x1b; // CBOR major 0, additional info 27 (u64 follows)
+    buf[0] = 0x1b;
     buf[1..9].copy_from_slice(&req.0.to_be_bytes());
     buf
 }
 
 pub fn decode_tag(buf: &[u8; 9]) -> SessId {
     if buf[0] != 0x1b {
-        // Not our tag framing; treat the value as garbage rather than panic.
         return SessId(u64::from_be_bytes(buf[1..9].try_into().unwrap()));
     }
     SessId(u64::from_be_bytes(buf[1..9].try_into().unwrap()))
 }
 
-/// Encode one envelope as CBOR bytes.
 pub fn encode_envelope(env: &Envelope) -> Result<Vec<u8>, crate::core::Error> {
     let mut out = Vec::with_capacity(64);
     ciborium::into_writer(env, &mut out)
@@ -249,27 +188,21 @@ pub fn decode_envelope(bytes: &[u8]) -> Result<Envelope, crate::core::Error> {
         .map_err(|e| crate::core::Error::protocol(format!("cbor decode: {e}")))
 }
 
-/// `Open` target grammar structured forms.
 pub mod target {
     use serde::{Deserialize, Serialize};
 
-    /// `Open{listen}` parameter block.
     #[derive(Clone, Debug, Serialize, Deserialize)]
     pub struct ListenParams {
-        /// The port to bind on the edge, e.g. "0.0.0.0:9100".
         pub bind: String,
-        /// The hub-side `lhost:lport` to dial back for each accepted conn.
         pub back: String,
     }
 
-    /// `Open{file_push}` parameter block.
     #[derive(Clone, Debug, Serialize, Deserialize)]
     pub struct FilePushParams {
         pub path: String,
         pub size: u64,
     }
 
-    /// `Open{file_pull}` parameter block.
     #[derive(Clone, Debug, Serialize, Deserialize)]
     pub struct FilePullParams {
         pub path: String,
@@ -376,7 +309,6 @@ mod tests {
         assert_eq!(r.received, 12);
         assert_eq!(r.error, "short write: disk full");
 
-        // Error text over the bound is truncated, never rejected whole.
         let long = "x".repeat(1000);
         let long_frame = encode_push_receipt(false, 1, &long);
         assert_eq!(long_frame.len(), PUSH_RECEIPT_HDR + PUSH_RECEIPT_ERR_MAX);
@@ -385,8 +317,6 @@ mod tests {
             PUSH_RECEIPT_ERR_MAX
         );
 
-        // Malformed frames are rejected: bad magic, short frame, length
-        // mismatch.
         let mut bad_magic = ok_frame.clone();
         bad_magic[0] = b'Q';
         assert!(decode_push_receipt(&bad_magic).is_err());
@@ -395,7 +325,6 @@ mod tests {
         mismatch.extend_from_slice(b"junk");
         assert!(decode_push_receipt(&mismatch).is_err());
 
-        // The header implies the exact frame length for byte-counted reads.
         let hdr: [u8; PUSH_RECEIPT_HDR] = err_frame[..PUSH_RECEIPT_HDR].try_into().unwrap();
         assert_eq!(push_receipt_frame_len(&hdr).unwrap(), err_frame.len());
         assert!(push_receipt_frame_len(&{

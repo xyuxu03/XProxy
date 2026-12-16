@@ -41,18 +41,18 @@ XProxy 是一个用 Rust 编写的多级代理工具。hub 是控制节点，edg
 
 | 平台 | 文件 |
 |---|---|
-| Linux x86_64 | `xproxy.linux-amd64` |
-| Linux ARM64 | `xproxy.linux-arm64` |
-| Linux ARMv7 | `xproxy.linux-arm` |
-| Windows x86_64 | `xproxy.windows-amd64.exe` |
+| Linux x86_64 | `xproxy_linux_amd64` |
+| Linux ARM64 | `xproxy_linux_arm64` |
+| Linux ARMv7 | `xproxy_linux_arm` |
+| Windows x86_64 | `xproxy_windows_amd64.exe` |
 
 Linux amd64 安装示例：
 
 ```bash
-curl -LO https://github.com/xyuxu03/XProxy/releases/download/v3.2.0/xproxy.linux-amd64
-curl -LO https://github.com/xyuxu03/XProxy/releases/download/v3.2.0/SHA256SUMS
+curl -LO https://github.com/xyuxu03/XProxy/releases/latest/download/xproxy_linux_amd64
+curl -LO https://github.com/xyuxu03/XProxy/releases/latest/download/SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS
-sudo install -m 0755 xproxy.linux-amd64 /usr/local/bin/xproxy
+sudo install -m 0755 xproxy_linux_amd64 /usr/local/bin/xproxy
 xproxy version
 ```
 
@@ -216,7 +216,7 @@ xproxy hub --connect 192.168.1.10:9999 --passwd 'ChangeMe!' \
 {"v":1,"id":"a1","type":"result","cmd":"proxy socks","ok":true,"data":{"tunnel_id":"t1","listen":"127.0.0.1:11080","detail":"socks5 127.0.0.1:11080"}}
 ```
 
-完整 JSONL 协议、错误码和退出码见 [XProxy for AI agents](docs/agent.md)。
+完整 JSONL 协议、错误码和退出码见 [控制面协议](docs/control.md)。
 
 ## 注意事项
 
@@ -230,7 +230,7 @@ xproxy hub --connect 192.168.1.10:9999 --passwd 'ChangeMe!' \
 
 | 文档 | 内容 |
 |---|---|
-| [自动化与命令参考](docs/agent.md) | CLI、控制命令、JSONL、退出码、Python 示例 |
+| [自动化与命令参考](docs/control.md) | CLI、控制命令、JSONL、退出码、Python 示例 |
 | [传输层](docs/transport.md) | TCP / WS / WSS、代理、decoy、keepalive、重连 |
 | [WSS 部署](docs/deploy-wss.md) | nginx、Caddy、Cloudflare、证书与长连接 |
 | [协议设计](docs/design-v3.md) | v3 协议、拓扑、加密与模块契约 |

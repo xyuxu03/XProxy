@@ -20,11 +20,11 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
-            asset: xproxy.linux-amd64
+            asset: xproxy_linux_amd64
           - target: aarch64-unknown-linux-musl
-            asset: xproxy.linux-arm64
+            asset: xproxy_linux_arm64
           - target: armv7-unknown-linux-musleabihf
-            asset: xproxy.linux-arm
+            asset: xproxy_linux_arm
     steps:
       - uses: actions/checkout@v4
 
@@ -62,21 +62,12 @@ jobs:
 
       - name: Build static musl binary
         run: |
-          # Same mapping as local release-build.sh (release hygiene): the
-          # workspace and cargo home are remapped out of the compiler's
-          # path metadata so artifacts never embed checkout/CI paths. The
-          # helper computes both roots dynamically and gates the binary on
-          # any leaked local path.
           ./scripts/release-build.sh "${{ matrix.target }}"
 
       - name: Package
         run: |
           set -euo pipefail
           mkdir -p dist
-          # Bare binary, no archive wrapper. cp preserves the executable
-          # bit so the released Linux asset is runnable as downloaded
-          # (after the usual one-time `chmod +x`, which downloads cannot
-          # carry); the musl artifact itself ships static.
           cp "target/${{ matrix.target }}/release/xproxy" "dist/${{ matrix.asset }}"
 
       - name: Upload artifact
@@ -86,18 +77,11 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # Windows release artifact: a normal PE binary with the C runtime
-  # statically linked into it (+crt-static). It still depends on the
-  # ordinary Windows system DLLs — the checks below prove the static CRT
-  # and the path hygiene, never "zero dependencies".
   build-windows:
     name: build x86_64-pc-windows-msvc
     runs-on: windows-latest
     timeout-minutes: 40
     env:
-      # Applies to the target build only: `--target` is passed explicitly
-      # so host tools (build scripts, proc-macros) keep the dynamic CRT
-      # default, per the msvc crt-static guidance.
       RUSTFLAGS: -C target-feature=+crt-static
     defaults:
       run:
@@ -130,10 +114,6 @@ jobs:
       - name: Static-CRT release build (workspace/cargo-home remap)
         run: |
           set -euo pipefail
-          # Same remap hygiene as scripts/release-build.sh. The roots must
-          # be Windows-native paths, and that is exactly how Actions
-          # provides them: a Git-bash `pwd` would report an MSYS path the
-          # compiler never embeds and the remap could never match.
           REPO_ROOT="${GITHUB_WORKSPACE}"
           CARGO_HOME_RESOLVED="${CARGO_HOME:-${USERPROFILE}}/.cargo"
           export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${REPO_ROOT}=/xproxy-src --remap-path-prefix=${CARGO_HOME_RESOLVED}=/cargo-home"
@@ -158,14 +138,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          # Bare binary, no archive wrapper: a plain exe runs as
-          # downloaded with no extraction step.
-          cp "target/x86_64-pc-windows-msvc/release/xproxy.exe" "dist/xproxy.windows-amd64.exe"
+          cp "target/x86_64-pc-windows-msvc/release/xproxy.exe" "dist/xproxy_windows_amd64.exe"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: xproxy.windows-amd64.exe
+          name: xproxy_windows_amd64.exe
           path: dist/*
           if-no-files-found: error
 
@@ -187,9 +165,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          # The explicit xproxy.* glob covers exactly the four bare
-          # binaries and cannot pick up SHA256SUMS itself.
-          sha256sum xproxy.* > SHA256SUMS
+          sha256sum xproxy_* > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create release

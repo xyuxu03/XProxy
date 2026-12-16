@@ -1,5 +1,3 @@
-//! Human-readable rendering and shared result writers.
-
 use std::io::{self, Write};
 
 use serde_json::Value;
@@ -49,10 +47,6 @@ pub(super) fn render_error<W: Write, L: Write>(
     Ok(error.exit_code())
 }
 
-/// Render a command payload as human-readable text for the TTY frontend.
-///
-/// Runtime payloads may provide a pre-rendered `"human"` string; otherwise the
-/// documented fields are formatted here with a JSON fallback.
 pub fn render_human(cmd: &str, data: &Value) -> String {
     if let Some(human) = data.get("human").and_then(Value::as_str) {
         return human.to_string();
@@ -68,10 +62,9 @@ pub fn render_human(cmd: &str, data: &Value) -> String {
             "connected: {} edge(s)",
             data.get("count").map(Value::to_string).unwrap_or_default()
         ),
-        "enter" => match (data.get("number"), data.get("id").and_then(Value::as_str)) {
-            (Some(number), Some(id)) => format!("selected edge {number} ({id})"),
-            (Some(number), None) => format!("selected edge {number}"),
-            _ => "selected edge".to_string(),
+        "enter" => match data.get("number") {
+            Some(number) => format!("selected edge {number}"),
+            None => "selected edge".to_string(),
         },
         "leave" => "hub context".to_string(),
         "show" => format!(
@@ -183,10 +176,6 @@ fn render_topology(data: &Value) -> String {
         return text.to_string();
     }
     let mut out = String::new();
-    if let Some(root) = data.get("root").and_then(Value::as_str) {
-        out.push_str(root);
-        out.push('\n');
-    }
     if let Some(entries) = data.get("entries").and_then(Value::as_array) {
         let edge_count = entries
             .iter()
@@ -198,7 +187,6 @@ fn render_topology(data: &Value) -> String {
                 .get("number")
                 .map(Value::to_string)
                 .unwrap_or_default();
-            let id = entry.get("id").and_then(Value::as_str).unwrap_or_default();
             let role = entry
                 .get("role")
                 .and_then(Value::as_str)
@@ -208,18 +196,31 @@ fn render_topology(data: &Value) -> String {
                 .and_then(Value::as_bool)
                 .or_else(|| entry.get("direct").and_then(Value::as_bool))
                 .unwrap_or(false);
-            let description = entry
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            let name = if role == "hub" {
+                "hub".to_string()
+            } else if number.is_empty() || number == "0" {
+                "edge".to_string()
+            } else {
+                format!("edge-{number}")
+            };
+            let mut extras: Vec<&str> = Vec::new();
+            for field in ["label", "description"] {
+                let value = entry
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                if !value.is_empty() && value != name.as_str() && !extras.contains(&value) {
+                    extras.push(value);
+                }
+            }
             out.push_str(&format!(
-                "  {}  {id}  {role}  {}{}\n",
-                number,
+                "  {number}  {name}  {}{}\n",
                 if online { "online" } else { "offline" },
-                if description.is_empty() {
+                if extras.is_empty() {
                     String::new()
                 } else {
-                    format!("  {description}")
+                    format!("  {}", extras.join("  "))
                 }
             ));
         }
@@ -271,21 +272,44 @@ mod tests {
         let data = serde_json::json!({
             "root": "root",
             "entries": [
-                {"number": 0, "id": "root", "role": "hub", "direct": true},
+                {"number": 0, "id": "root", "role": "hub", "label": "hub", "online": true},
                 {"number": 1, "id": "peer-1", "role": "edge", "online": true, "description": "prod"}
             ]
         });
         let text = render_human("topo", &data);
-        assert!(text.contains("1 edge(s)"));
-        assert!(text.contains("hub"));
-        assert!(text.contains("edge"));
-        assert!(text.contains("peer-1"));
+        assert_eq!(
+            text,
+            "1 edge(s)\n  0  hub  online\n  1  edge-1  online  prod"
+        );
+        assert!(!text.contains("root"));
+        assert!(!text.contains("peer-1"));
+    }
+
+    #[test]
+    fn human_rendering_shows_edge_labels_without_peer_ids() {
+        let data = serde_json::json!({
+            "entries": [
+                {"number": 0, "id": "hub-id", "role": "hub", "label": "hub", "direct": true},
+                {
+                    "number": 1,
+                    "id": "peer-1",
+                    "role": "edge",
+                    "label": "edge@10.0.0.1:9999",
+                    "description": "prod",
+                    "online": true
+                }
+            ]
+        });
+        assert_eq!(
+            render_human("topo", &data),
+            "1 edge(s)\n  0  hub  online\n  1  edge-1  online  edge@10.0.0.1:9999  prod"
+        );
     }
 
     #[test]
     fn human_rendering_uses_edge_language_for_selection() {
         let entered = serde_json::json!({"number": 2, "id": "peer-2"});
-        assert_eq!(render_human("enter", &entered), "selected edge 2 (peer-2)");
+        assert_eq!(render_human("enter", &entered), "selected edge 2");
         let shown = serde_json::json!({"number": 2, "label": "prod"});
         assert_eq!(render_human("show", &shown), "edge: 2\nlabel: prod");
         let waited = serde_json::json!({"count": 3, "edges": [1, 2, 3]});

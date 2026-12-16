@@ -1,6 +1,3 @@
-//! Shared test fixtures: embedded PEM material written to a temp dir, echo
-//! servers and roundtrip helpers.
-
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -29,7 +26,6 @@ mod supervisor;
 mod ws_write;
 mod wss_tls;
 
-/// Write the embedded PEM material once per test process.
 fn fixtures() -> &'static Fixtures {
     FIXTURES.get_or_init(|| {
         let dir = std::env::temp_dir().join(format!(
@@ -57,17 +53,14 @@ fn fixtures() -> &'static Fixtures {
     })
 }
 
-/// Path to a fixture file by name.
 pub fn fixture(name: &str) -> PathBuf {
     fixtures().dir.join(name)
 }
 
-/// SHA-256 fingerprint (lowercase hex) of the embedded server certificate.
 pub fn server_fingerprint() -> String {
     crate::transport::tls::pem_fingerprint(SERVER_CERT.as_bytes()).expect("fingerprint")
 }
 
-/// A plain TCP echo server: every accepted connection is copied back.
 pub async fn spawn_echo_tcp() -> anyhow::Result<SocketAddr> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -94,13 +87,11 @@ pub async fn spawn_echo_tcp() -> anyhow::Result<SocketAddr> {
     Ok(addr)
 }
 
-/// A server that accepts TCP connections but then stays completely silent
-/// (never sends a TLS ServerHello nor a 101 response).
 async fn spawn_silent_tcp_server() -> anyhow::Result<std::net::SocketAddr> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     tokio::spawn(async move {
-        let mut held = Vec::new(); // accept and hold, never respond
+        let mut held = Vec::new();
         loop {
             match listener.accept().await {
                 Ok((sock, _)) => held.push(sock),
@@ -111,7 +102,6 @@ async fn spawn_silent_tcp_server() -> anyhow::Result<std::net::SocketAddr> {
     Ok(addr)
 }
 
-/// Echo everything received on `link` back to the peer until EOF.
 pub fn spawn_link_echo(link: Link) {
     tokio::spawn(async move {
         let mut link = link;
@@ -129,15 +119,12 @@ pub fn spawn_link_echo(link: Link) {
     });
 }
 
-/// Accept exactly one link from `listener` and echo on it.
 pub async fn accept_and_echo(listener: &Listener) -> anyhow::Result<()> {
     let (link, _) = listener.accept().await?;
     spawn_link_echo(link);
     Ok(())
 }
 
-/// Write `payload` through `client`, expect it echoed back by a task
-/// previously spawned via [`spawn_link_echo`]/[`accept_and_echo`].
 pub async fn roundtrip(client: &mut Link, payload: &[u8]) -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     client.write_all(payload).await?;

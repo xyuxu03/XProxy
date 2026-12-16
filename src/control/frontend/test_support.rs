@@ -1,5 +1,3 @@
-//! Shared mock backends and failing writers for frontend tests.
-
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};

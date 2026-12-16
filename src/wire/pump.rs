@@ -1,23 +1,10 @@
-//! Neutral data-pump helpers shared by the hub and edge runtimes.
-//!
-//! Kept here (wire) so neither runtime depends on the other; both pump a
-//! plain TCP connection against an incoming yamux data stream with cancel
-//! wiring into the supervised session table.
-
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 use crate::core::{CancelGuard, SessId};
 
-/// Data-pump copy buffer, shared by every pump direction. 64 KiB reduces
-/// per-syscall overhead on loopback links with bounded per-session memory
-/// (8 KiB measurably throttled the single-hop data path).
 pub(crate) const PUMP_BUF_SIZE: usize = 64 * 1024;
 
-/// One-direction copy with an explicit buffer. EOF simply ends the
-/// direction: shutdown/FIN decisions stay with the caller so each pump keeps
-/// its exact previous half-close semantics (this is `tokio::io::copy` with a
-/// configurable buffer).
 pub(crate) async fn copy_sized<R, W>(
     reader: &mut R,
     writer: &mut W,
@@ -38,7 +25,6 @@ where
     }
 }
 
-/// Shared TCP ↔ yamux-stream pump with cancel + table cleanup.
 pub(crate) async fn pump_tcp(
     sock: tokio::net::TcpStream,
     stream: yamux::Stream,
@@ -49,11 +35,6 @@ pub(crate) async fn pump_tcp(
     let compat = stream.compat();
     let (mut sr, mut sw) = tokio::io::split(compat);
     let (mut tr, mut tw) = sock.into_split();
-    // Propagate EOF as a FIN on the destination write half in *both*
-    // directions. Dropping a write half is not enough: without an explicit
-    // shutdown the peer keeps its read half open, both pumps block, and the
-    // accepted socket plus the remote dial socket leak (the CI soak exposed
-    // this as one leaked FD per SOCKS request).
     let up = async {
         let mut buf = vec![0u8; PUMP_BUF_SIZE];
         let res = copy_sized(&mut tr, &mut sw, &mut buf).await;

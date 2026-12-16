@@ -1,14 +1,3 @@
-//! Utility subcommands that do not need a live control session.
-//!
-//! Currently only `xproxy ctl port-reuse start|stop`, which writes the
-//! `rkon`/`rkoff` trigger to a remote listener that owns the iptables
-//! rules. `--lport` is accepted for scripts that track the local redirect
-//! port but is never put on the wire.
-//!
-//! Port reuse is a Linux feature: the trigger arms netfilter rules owned
-//! by a cooperating Linux-side listener. Builds for any other OS refuse
-//! the command with a usage error instead of pretending to work.
-
 use std::io::Write;
 
 use clap::{Args as ClapArgs, Subcommand, ValueEnum};
@@ -35,60 +24,44 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(target_os = "linux")]
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Port-reuse start trigger. Shared with the Linux iptables rules.
 #[cfg(target_os = "linux")]
 pub const START_FORWARDING: &[u8] = b"rkon";
-/// Port-reuse stop trigger.
 #[cfg(target_os = "linux")]
 pub const STOP_FORWARDING: &[u8] = b"rkoff";
 
-/// `xproxy ctl` arguments.
 #[derive(ClapArgs, Debug)]
 pub struct Args {
-    /// Utility command to run.
     #[command(subcommand)]
     pub command: CtlCommand,
 }
 
-/// Utility subcommands.
 #[derive(Subcommand, Debug)]
 pub enum CtlCommand {
-    /// Send the port-reuse start or stop trigger over TCP.
     #[command(name = "port-reuse")]
     PortReuse(PortReuseArgs),
 }
 
-/// `xproxy ctl port-reuse` arguments.
 #[derive(ClapArgs, Debug)]
 pub struct PortReuseArgs {
-    /// `start` or `stop`.
     #[arg(value_enum)]
     pub action: ReuseAction,
-    /// Remote host running the port-reuse listener.
     #[arg(long)]
     pub rhost: String,
-    /// Remote reused port.
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
     pub rport: u16,
-    /// Optional local listener port for iptables mode. Validated, not sent.
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
     pub lport: Option<u16>,
-    /// Emit one JSON result object on stdout.
     #[arg(long)]
     pub json: bool,
 }
 
-/// Port-reuse action.
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReuseAction {
-    /// Enable forwarding rules.
     Start,
-    /// Disable forwarding rules.
     Stop,
 }
 
 impl ReuseAction {
-    /// Canonical action name.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Start => "start",
@@ -96,7 +69,6 @@ impl ReuseAction {
         }
     }
 
-    /// Trigger payload written to the remote listener.
     #[cfg(target_os = "linux")]
     pub fn magic(self) -> &'static [u8] {
         match self {
@@ -106,7 +78,6 @@ impl ReuseAction {
     }
 }
 
-/// Run a utility command and return its process exit code.
 pub async fn run(args: Args) -> i32 {
     match args.command {
         CtlCommand::PortReuse(args) => {
@@ -117,12 +88,6 @@ pub async fn run(args: Args) -> i32 {
     }
 }
 
-/// Testable port-reuse driver.
-///
-/// On Linux, writes the trigger to the remote listener; anywhere else the
-/// command refuses up front with a usage error — the semantics (arming
-/// iptables rules through a Linux-side listener) only exist on Linux, so
-/// a "successful" write from another OS would be a silent no-op lie.
 #[allow(clippy::unused_async)]
 pub async fn run_port_reuse<W: Write, E: Write>(
     args: &PortReuseArgs,
@@ -264,9 +229,6 @@ fn format_host_port(host: &str, port: u16) -> String {
 mod tests {
     use super::*;
 
-    /// On non-Linux builds the command must refuse up front with a usage
-    /// error (exit 2) — and the JSON mode must still emit the standard
-    /// error envelope, so automation sees the same shape everywhere.
     #[cfg(not(target_os = "linux"))]
     #[tokio::test]
     async fn non_linux_refuses_with_usage_error_and_json_envelope() {
@@ -293,7 +255,6 @@ mod tests {
             .as_str()
             .is_some_and(|message| message.contains("only supported on Linux")));
 
-        // Human mode: the same refusal logs to stderr.
         let args = PortReuseArgs {
             json: false,
             ..args

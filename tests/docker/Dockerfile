@@ -1,7 +1,3 @@
-# Multi-stage build for the XProxy Rust binary.
-#
-# The builder uses Alpine's native musl target so the resulting binary is fully
-# static. The runtime image only needs curl for the E2E assertions.
 ARG RUST_IMAGE=rust:1.100-alpine
 FROM ${RUST_IMAGE} AS build
 

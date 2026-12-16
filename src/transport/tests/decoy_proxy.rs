@@ -1,8 +1,3 @@
-//! Decoy reverse proxy (`--decoy-backend`): strict head parsing, hop-by-hop
-//! filtering, request-body framing, backend failure mapping and live
-//! proxy round-trips over loopback. The static decoy page (no backend) is
-//! covered by `wss_tls.rs`; here the real proxy path is exercised.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,9 +15,6 @@ use crate::transport::ws::DecoyRequest;
 use crate::transport::{Transport, XT};
 
 use super::*;
-
-// ---------------------------------------------------------------------------
-// helpers
 
 fn body_of(head: &ReqHead) -> ReqBody {
     head.body
@@ -53,8 +45,6 @@ struct Recorded {
 
 type Responder = Arc<dyn Fn(&Recorded) -> Vec<u8> + Send + Sync>;
 
-/// A loopback HTTP backend: one connection per request (the proxy sends
-/// `Connection: close`), records every request, answers via `responder`.
 async fn spawn_backend(responder: Responder) -> (u16, Arc<Mutex<Vec<Recorded>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -76,7 +66,7 @@ async fn spawn_backend(responder: Responder) -> (u16, Arc<Mutex<Vec<Recorded>>>)
                     }
                     let n = sock.read(&mut chunk).await.unwrap_or(0);
                     if n == 0 {
-                        return; // peer gave up
+                        return;
                     }
                     buf.extend_from_slice(&chunk[..n]);
                 };
@@ -98,8 +88,6 @@ async fn spawn_backend(responder: Responder) -> (u16, Arc<Mutex<Vec<Recorded>>>)
                 body.truncate(content_length);
                 let record = Recorded { head, body };
                 let response = responder(&record);
-                // Record before answering so a client that saw the response can
-                // immediately assert on the recorded request.
                 sink.lock().unwrap().push(record);
                 let _ = sock.write_all(&response).await;
                 let _ = sock.shutdown().await;
@@ -113,28 +101,11 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-/// Dial budget used by the Unix refused-port probe below: a candidate only
-/// counts as provably refused when the refusal lands *within* this window,
-/// which equals the connect budget of the test that consumes the port — so a
-/// probe-certified port can never fall into the 504 timeout branch.
 #[cfg(not(target_os = "windows"))]
 const REFUSAL_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// (Unix only) A low port that provably refuses connections.
-///
-/// Binding an ephemeral port (`0`) and releasing it is NOT deterministic:
-/// the freed port returns to the dynamic-port pool that every concurrent
-/// port-0 listener draws from, so another test's silent listener could claim
-/// it. Instead, dial fixed low ports — outside the ephemeral range, which
-/// port-0 listeners never pick — and accept a candidate only when it refuses
-/// immediately. This probe must NOT be used on Windows: the CI runners drop
-/// low-port dials entirely (job 145968807940 timed out on all candidates),
-/// so Windows uses the 0.0.0.0 fixture from [`unreachable_backend`].
 #[cfg(not(target_os = "windows"))]
 async fn find_refused_port() -> u16 {
-    // Well-known services that are never listening in CI, led by discard (9)
-    // and echo (7). Connecting to low ports needs no privilege on any
-    // supported platform.
     const CANDIDATES: [u16; 8] = [9, 7, 1, 19, 17, 13, 11, 79];
     let mut skipped: Vec<String> = Vec::new();
     for port in CANDIDATES {
@@ -144,8 +115,6 @@ async fn find_refused_port() -> u16 {
         )
         .await;
         match attempt {
-            // The only acceptable outcome: an immediate refusal — exactly what
-            // the production dial will observe moments later.
             Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
                 return port;
             }
@@ -163,25 +132,9 @@ async fn find_refused_port() -> u16 {
     );
 }
 
-/// Explicit port paired with the `0.0.0.0` Windows fixture (see
-/// [`unreachable_backend`]): any port works because the address itself is
-/// unreachable, and a fixed low port keeps the URL stable in diagnostics.
 #[cfg(target_os = "windows")]
 const WINDOWS_UNREACHABLE_PORT: u16 = 9;
 
-/// Host and port of a backend that the decoy proxy deterministically cannot
-/// reach, so the exchange must answer 502 (a real dial failure) and never 504.
-///
-/// * Windows: `0.0.0.0:<port>`. Connecting to the unspecified address fails
-///   immediately with os error 10049 / WSAEADDRNOTAVAIL
-///   (`ErrorKind::AddrNotAvailable`) — CI-verified and independent of
-///   firewall state or refusal timing. Note this is NOT
-///   `ConnectionRefused`; it is the AddrNotAvailable error path. Low ports
-///   must not be probed on Windows: the CI runners drop low-port dials
-///   entirely (job 145968807940 timed out on all probe candidates).
-/// * Unix: a probe-certified low port that refuses immediately
-///   (ECONNREFUSED). `0.0.0.0` is NOT usable there — connecting to it hits
-///   loopback, which is exactly what a real listener may occupy.
 async fn unreachable_backend() -> (String, u16) {
     #[cfg(target_os = "windows")]
     {
@@ -193,9 +146,6 @@ async fn unreachable_backend() -> (String, u16) {
     }
 }
 
-/// Run one decoy exchange over a duplex pair; returns what the "client" saw.
-/// The backend is always loopback; use [`spawn_proxy`] directly for a
-/// different backend host (e.g. the Windows `0.0.0.0` unreachable fixture).
 async fn proxy_once(
     head: &str,
     remainder: &[u8],
@@ -221,10 +171,6 @@ async fn proxy_once(
     response
 }
 
-/// Spawn the decoy proxy task over a duplex pair and return the client half
-/// for step-by-step (interactive) request writing. The backend host is a
-/// parameter so platform-specific fixtures (e.g. `0.0.0.0` on Windows) are
-/// not silently rewritten to loopback.
 async fn spawn_proxy(
     backend_host: &str,
     backend_port: u16,
@@ -254,9 +200,6 @@ async fn spawn_proxy(
     client_side
 }
 
-// ---------------------------------------------------------------------------
-// pure parsing
-
 #[test]
 fn parses_simple_get_with_query() {
     let head = b"GET /a/b?x=1&y=2 HTTP/1.1\r\nHost: example.test\r\n\r\n";
@@ -265,7 +208,6 @@ fn parses_simple_get_with_query() {
     assert_eq!(req.target, "/a/b?x=1&y=2");
     assert!(req.version_11);
     assert_eq!(body_of(&req), ReqBody::None);
-    // Original header spelling is preserved; only matching is case-insensitive.
     assert_eq!(req.headers[0].0, "Host");
 }
 
@@ -281,8 +223,6 @@ fn parses_length_and_chunked_bodies() {
     assert!(matches!(body_of(&req), ReqBody::Chunked));
     assert!(req.version_11);
 
-    // Transfer-Encoding is an HTTP/1.1 coding: HTTP/1.0 requests may not
-    // declare it at all.
     assert_eq!(
         parse_request_head(b"POST /p HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap_err(),
         ProxyError::BadRequest
@@ -291,7 +231,6 @@ fn parses_length_and_chunked_bodies() {
 
 #[test]
 fn transfer_encoding_rules_are_strict_on_both_legs() {
-    // Duplicate TE headers are rejected even when both say chunked.
     assert_eq!(
         parse_request_head(
             b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"
@@ -299,7 +238,6 @@ fn transfer_encoding_rules_are_strict_on_both_legs() {
         .unwrap_err(),
         ProxyError::BadRequest
     );
-    // Mixed codings across two headers: rejected.
     assert_eq!(
         parse_request_head(
             b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n"
@@ -307,8 +245,6 @@ fn transfer_encoding_rules_are_strict_on_both_legs() {
         .unwrap_err(),
         ProxyError::BadRequest
     );
-    // One header listing several codings: rejected (value must be exactly
-    // `chunked`).
     assert_eq!(
         parse_request_head(
             b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"
@@ -316,7 +252,6 @@ fn transfer_encoding_rules_are_strict_on_both_legs() {
         .unwrap_err(),
         ProxyError::BadRequest
     );
-    // The same strictness for backend responses (502, not 400).
     assert_eq!(
         parse_response_head(
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"
@@ -335,12 +270,10 @@ fn transfer_encoding_rules_are_strict_on_both_legs() {
         parse_response_head(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n").unwrap_err(),
         ProxyError::BadGateway
     );
-    // Chunked on an HTTP/1.0 backend response is malformed too.
     assert_eq!(
         parse_response_head(b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap_err(),
         ProxyError::BadGateway
     );
-    // OWS and case around the value are tolerated.
     let resp =
         parse_response_head(b"HTTP/1.1 200 OK\r\nTransfer-Encoding:  Chunked \r\n\r\n").unwrap();
     assert_eq!(resp.body, RespBody::Chunked);
@@ -348,12 +281,10 @@ fn transfer_encoding_rules_are_strict_on_both_legs() {
 
 #[test]
 fn host_header_rules() {
-    // HTTP/1.1 requires exactly one Host.
     assert_eq!(
         parse_request_head(b"GET / HTTP/1.1\r\n\r\n").unwrap_err(),
         ProxyError::BadRequest
     );
-    // Duplicate Host is rejected for ANY version.
     assert_eq!(
         parse_request_head(b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").unwrap_err(),
         ProxyError::BadRequest
@@ -362,31 +293,26 @@ fn host_header_rules() {
         parse_request_head(b"GET / HTTP/1.0\r\nHost: a\r\nHost: b\r\n\r\n").unwrap_err(),
         ProxyError::BadRequest
     );
-    // Empty Host value is rejected for any version that sends one.
     assert_eq!(
         parse_request_head(b"GET / HTTP/1.1\r\nHost: \r\n\r\n").unwrap_err(),
         ProxyError::BadRequest
     );
-    // HTTP/1.0 may omit Host entirely (the backend leg supplies one).
     let req = parse_request_head(b"GET / HTTP/1.0\r\n\r\n").unwrap();
     assert!(!req.version_11);
 }
 
 #[test]
 fn expect_header_rules() {
-    // Exactly one Expect: 100-continue is recognized.
     let req = parse_request_head(
         b"POST / HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n",
     )
     .unwrap();
     assert!(req.expect_continue);
 
-    // Any other Expect value is refused with 417 semantics.
     assert_eq!(
         parse_request_head(b"POST / HTTP/1.1\r\nHost: h\r\nExpect: 200-ok\r\n\r\n").unwrap_err(),
         ProxyError::ExpectationFailed
     );
-    // Duplicate Expect headers are ambiguous.
     assert_eq!(
         parse_request_head(
             b"POST / HTTP/1.1\r\nHost: h\r\nExpect: 100-continue\r\nExpect: 100-continue\r\n\r\n"
@@ -402,7 +328,6 @@ fn backend_request_supplies_configured_host_when_client_omits_it() {
         host: "decoy.test".into(),
         port: 8080,
     };
-    // HTTP/1.0 without Host: the unified HTTP/1.1 request gets the authority.
     let req = parse_request_head(b"GET / HTTP/1.0\r\n\r\n").unwrap();
     let text = String::from_utf8(build_backend_request(&req, 0, &backend).to_vec()).unwrap();
     assert!(
@@ -411,13 +336,11 @@ fn backend_request_supplies_configured_host_when_client_omits_it() {
     );
     assert!(text.contains("Connection: close"), "{text:?}");
 
-    // A client Host is passed through and never overwritten.
     let req = parse_request_head(b"GET / HTTP/1.1\r\nHost: client.test\r\n\r\n").unwrap();
     let text = String::from_utf8(build_backend_request(&req, 0, &backend).to_vec()).unwrap();
     assert!(text.contains("Host: client.test\r\n"), "{text:?}");
     assert!(!text.contains("decoy.test"), "{text:?}");
 
-    // Default port 80 renders a bare host; IPv6 gets brackets.
     assert_eq!(
         backend_authority(&DecoyBackend {
             host: "decoy.test".into(),
@@ -437,70 +360,56 @@ fn backend_request_supplies_configured_host_when_client_omits_it() {
 #[test]
 fn rejects_smuggling_shapes() {
     let cases: Vec<(&[u8], ProxyError)> = vec![
-        // Duplicate Content-Length, even with equal values.
         (
             b"POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n".as_slice(),
             ProxyError::BadRequest,
         ),
-        // Content-Length together with Transfer-Encoding.
         (
             b"POST / HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"
                 .as_slice(),
             ProxyError::BadRequest,
         ),
-        // Unsupported transfer coding.
         (
             b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n".as_slice(),
             ProxyError::BadRequest,
         ),
-        // obs-fold continuation line.
         (
             b"GET / HTTP/1.1\r\nX-A: one\r\n two\r\n\r\n".as_slice(),
             ProxyError::BadRequest,
         ),
-        // Whitespace before the header colon.
         (
             b"GET / HTTP/1.1\r\nHost : h\r\n\r\n".as_slice(),
             ProxyError::BadRequest,
         ),
-        // Non-token field name.
         (
             b"GET / HTTP/1.1\r\nFo o: v\r\n\r\n".as_slice(),
             ProxyError::BadRequest,
         ),
-        // Control character in a field value.
         (
             b"GET / HTTP/1.1\r\nX-A: \x01bad\r\n\r\n".as_slice(),
             ProxyError::BadRequest,
         ),
-        // Absolute-form target.
         (
             b"GET http://evil.test/x HTTP/1.1\r\nHost: h\r\n\r\n".as_slice(),
             ProxyError::BadRequest,
         ),
-        // Fragment in the target.
         (
             b"GET /a#frag HTTP/1.1\r\nHost: h\r\n\r\n".as_slice(),
             ProxyError::BadRequest,
         ),
-        // Unknown version.
         (b"GET / HTTP/2.0\r\n\r\n".as_slice(), ProxyError::BadRequest),
-        // Non-digit or signed Content-Length.
         (
             b"POST / HTTP/1.1\r\nContent-Length: +5\r\n\r\n".as_slice(),
             ProxyError::BadRequest,
         ),
-        // Wrong token count.
         (
             b"GET / HTTP/1.1 extra\r\n\r\n".as_slice(),
             ProxyError::BadRequest,
         ),
-        // Non-token method.
         (
             b"GE(T / HTTP/1.1\r\n\r\n".as_slice(),
             ProxyError::BadRequest,
         ),
-        // Non-ASCII target.
         ("GET /ä HTTP/1.1\r\n\r\n".as_bytes(), ProxyError::BadRequest),
     ];
     for (head, expected) in cases {
@@ -571,9 +480,6 @@ fn parses_chunk_size_lines() {
     assert_eq!(parse_chunk_size(b"-5"), None);
 }
 
-// ---------------------------------------------------------------------------
-// live proxy round-trips
-
 #[tokio::test]
 async fn proxies_get_preserving_method_path_query_and_filters_headers() {
     let (port, recorded) = spawn_backend(Arc::new(|req: &Recorded| {
@@ -598,13 +504,11 @@ async fn proxies_get_preserving_method_path_query_and_filters_headers() {
     assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text:?}");
     assert!(text.contains("X-Backend: yes"), "{text:?}");
     assert!(text.ends_with("decoy-ok!"), "{text:?}");
-    // Hop-by-hop data from the backend is stripped; we declare close.
     assert!(text.contains("Connection: close"), "{text:?}");
     assert!(
         !text.to_ascii_lowercase().contains("keep-alive"),
         "{text:?}"
     );
-    // No tool fingerprint anywhere.
     assert!(!text.to_ascii_lowercase().contains("xproxy"), "{text:?}");
 
     let records = recorded.lock().unwrap();
@@ -695,7 +599,6 @@ async fn relays_chunked_response_framing_to_http11_client() {
     let text = String::from_utf8_lossy(&response).to_string();
     assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text:?}");
     assert!(text.contains("Transfer-Encoding: chunked"), "{text:?}");
-    // The backend's chunk framing and trailers are re-framed, not relayed raw.
     assert!(
         text.ends_with("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"),
         "{text:?}"
@@ -722,10 +625,7 @@ async fn downgrades_chunked_response_to_eof_framing_for_http10_client() {
     )
     .await;
     let text = String::from_utf8_lossy(&response).to_string();
-    // The backend's status line is forwarded verbatim (HTTP/1.1 is a legal
-    // answer to an HTTP/1.0 request); only the chunked framing is downgraded.
     assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text:?}");
-    // No chunk framing may reach an HTTP/1.0 client; raw body + close instead.
     assert!(
         !text.to_ascii_lowercase().contains("transfer-encoding"),
         "{text:?}"
@@ -771,7 +671,6 @@ async fn head_request_gets_headers_without_body() {
     let text = String::from_utf8_lossy(&response).to_string();
     assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text:?}");
     assert!(text.contains("Content-Length: 123"), "{text:?}");
-    // Head block only: nothing after the terminating blank line.
     assert!(text.ends_with("\r\n\r\n"), "{text:?}");
 }
 
@@ -800,16 +699,6 @@ async fn backend_status_500_is_passed_through_verbatim() {
 #[tokio::test]
 async fn unreachable_backend_answers_502() {
     let (backend_host, backend_port) = unreachable_backend().await;
-    // The fixture is certified unreachable: on Unix a direct dial to the
-    // probe-certified low port refuses immediately (ECONNREFUSED); on Windows
-    // a dial to 0.0.0.0:<port> fails immediately with os error 10049 /
-    // WSAEADDRNOTAVAIL (`ErrorKind::AddrNotAvailable`) — NOT
-    // ConnectionRefused, and independent of firewall behavior or refusal
-    // timing. Both are non-timeout dial failures and must classify as a
-    // refusal (502), never as a connect timeout (504), so the hurry budget
-    // stays exactly as tight as for every other failure-mapping test. The
-    // fixture host is passed verbatim to the backend config (never rewritten
-    // to loopback).
     let mut client = spawn_proxy(
         &backend_host,
         backend_port,
@@ -836,7 +725,6 @@ async fn unreachable_backend_answers_502() {
 async fn silent_backend_answers_504() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    // Accept and HOLD every connection: never read, never answer.
     tokio::spawn(async move {
         let mut held = Vec::new();
         while let Ok((sock, _)) = listener.accept().await {
@@ -885,7 +773,6 @@ async fn oversized_chunked_body_answers_413() {
     }))
     .await;
 
-    // One declared chunk over the cap is rejected right after its size line.
     let remainder = format!("{}\r\n", 1024 * 1024 + 1).into_bytes();
     let response = proxy_once(
         "POST /big-chunked HTTP/1.1\r\nHost: probe.test\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -921,9 +808,6 @@ async fn malformed_request_answers_400() {
     assert!(recorded.lock().unwrap().is_empty());
 }
 
-// ---------------------------------------------------------------------------
-// listener-level: the WebSocket path coexists with the decoy backend
-
 #[tokio::test]
 async fn ws_upgrade_and_decoy_proxy_share_one_listener() -> anyhow::Result<()> {
     let (port, recorded) = spawn_backend(Arc::new(|_req: &Recorded| {
@@ -953,11 +837,9 @@ async fn ws_upgrade_and_decoy_proxy_share_one_listener() -> anyhow::Result<()> {
         }
     });
 
-    // A real WebSocket client still completes the upgrade and echo round-trip.
     let mut client = transport.connect(&format!("ws://{addr}/ws")).await?;
     roundtrip(&mut client, b"still websocket").await?;
 
-    // A plain GET on the same port is reverse-proxied to the backend.
     let mut raw = tokio::net::TcpStream::connect(addr).await?;
     raw.write_all(b"GET /proxied HTTP/1.1\r\nHost: probe.test\r\n\r\n")
         .await?;
@@ -970,11 +852,6 @@ async fn ws_upgrade_and_decoy_proxy_share_one_listener() -> anyhow::Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// hardening regressions
-
-/// A hostile chunk size that overflows the naive `out.len() + size` check must
-/// answer 413 without panicking or attempting a huge allocation.
 #[tokio::test]
 async fn chunked_size_overflow_is_capped_not_panicking() {
     let (port, recorded) = spawn_backend(Arc::new(|_req: &Recorded| {
@@ -982,7 +859,6 @@ async fn chunked_size_overflow_is_capped_not_panicking() {
     }))
     .await;
 
-    // One small chunk, then a size line of u64::MAX.
     let remainder = b"5\r\nhello\r\nffffffffffffffff\r\n".to_vec();
     let response = proxy_once(
         "POST /overflow HTTP/1.1\r\nHost: probe.test\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -999,13 +875,9 @@ async fn chunked_size_overflow_is_capped_not_panicking() {
     assert!(recorded.lock().unwrap().is_empty());
 }
 
-/// After the final response head reached the client, a later failure (here an
-/// illegal chunk size inside a valid 200 chunked response) may only close the
-/// connection — never append a synthesized second response.
 #[tokio::test]
 async fn no_second_response_after_final_head_started() {
     let (port, _) = spawn_backend(Arc::new(|_req: &Recorded| {
-        // Valid chunked 200 head, one good chunk, then garbage chunk sizes.
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\nzz\r\nzz\r\n".to_vec()
     }))
     .await;
@@ -1019,20 +891,15 @@ async fn no_second_response_after_final_head_started() {
     .await;
     let text = String::from_utf8_lossy(&response).to_string();
     assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text:?}");
-    // Exactly one status line, and it is not a synthesized 502.
     assert_eq!(
         text.matches("HTTP/1.1").count(),
         1,
         "double response: {text:?}"
     );
     assert!(!text.contains("Bad Gateway"), "{text:?}");
-    // The good chunk was still relayed before the connection closed.
     assert!(text.contains("hello"), "{text:?}");
 }
 
-/// `Expect: 100-continue` with the body already buffered in the remainder:
-/// the interim 100 goes out before the body is consumed, then the final
-/// response — never two final responses.
 #[tokio::test]
 async fn expect_100_continue_with_body_already_buffered() {
     let (port, recorded) = spawn_backend(Arc::new(|req: &Recorded| {
@@ -1063,15 +930,11 @@ async fn expect_100_continue_with_body_already_buffered() {
         text.starts_with("HTTP/1.1 100 Continue\r\n\r\n"),
         "interim missing: {text:?}"
     );
-    // Exactly one interim (100) and one final (200).
     assert_eq!(text.matches("HTTP/1.1").count(), 2, "{text:?}");
     assert!(text.ends_with("ok"), "{text:?}");
     assert_eq!(recorded.lock().unwrap().len(), 1);
 }
 
-/// `Expect: 100-continue` where the client actually waits for the interim
-/// before sending the body: the 100 must arrive unprompted, the late body is
-/// forwarded, and the exchange finishes with a single final response.
 #[tokio::test]
 async fn expect_100_continue_client_waits_then_sends_body() {
     let (port, recorded) = spawn_backend(Arc::new(|req: &Recorded| {
@@ -1081,11 +944,8 @@ async fn expect_100_continue_client_waits_then_sends_body() {
     .await;
 
     let head = "POST /wait HTTP/1.1\r\nHost: probe.test\r\nExpect: 100-continue\r\nContent-Length: 9\r\n\r\n";
-    // The head was already consumed by the listener read (DecoyRequest.head):
-    // the duplex socket starts right after it, so nothing is written first.
     let mut client = spawn_proxy("127.0.0.1", port, head, b"", fast_timeouts()).await;
 
-    // The interim response must arrive before any body is sent.
     let mut interim = vec![0u8; "HTTP/1.1 100 Continue\r\n\r\n".len()];
     client
         .read_exact(&mut interim)
@@ -1093,7 +953,6 @@ async fn expect_100_continue_client_waits_then_sends_body() {
         .expect("read interim 100");
     assert_eq!(interim, b"HTTP/1.1 100 Continue\r\n\r\n");
 
-    // Now the client releases its body.
     client
         .write_all(b"late-body")
         .await
@@ -1109,8 +968,6 @@ async fn expect_100_continue_client_waits_then_sends_body() {
     assert_eq!(recorded.lock().unwrap().len(), 1);
 }
 
-/// An Expect value the proxy cannot satisfy answers 417 immediately — before
-/// the body is read and before the backend is ever contacted.
 #[tokio::test]
 async fn unsupported_expect_answers_417_before_backend() {
     let (port, recorded) = spawn_backend(Arc::new(|_req: &Recorded| {
@@ -1133,8 +990,6 @@ async fn unsupported_expect_answers_417_before_backend() {
     assert!(recorded.lock().unwrap().is_empty());
 }
 
-/// The response-head cap is enforced against the found terminator position:
-/// an exactly-`MAX_HEAD` head passes, one byte more is refused with 502.
 #[tokio::test]
 async fn response_head_cap_boundary() {
     let fixed = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Pad: ".len() + 2 + 2;
@@ -1160,7 +1015,6 @@ async fn response_head_cap_boundary() {
     let text = String::from_utf8_lossy(&exact).to_string();
     assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text:?}");
     assert!(text.ends_with("ok"), "{text:?}");
-    // The full padded head was forwarded (not truncated, not replaced by 502).
     assert!(
         text.contains(&format!("X-Pad: {}\r\n", "x".repeat(pad))),
         "padded header lost: {text:?}"
@@ -1190,8 +1044,6 @@ async fn response_head_cap_boundary() {
     );
 }
 
-/// Same boundary for the inbound request head: exactly-`MAX_HEAD` is proxied,
-/// one byte more is dropped without any response.
 #[tokio::test]
 async fn request_head_cap_boundary() -> anyhow::Result<()> {
     let (port, _recorded) = spawn_backend(Arc::new(|_req: &Recorded| {
@@ -1221,7 +1073,6 @@ async fn request_head_cap_boundary() -> anyhow::Result<()> {
         }
     });
 
-    // Exactly at the cap: accepted and proxied.
     let prefix = "GET /cap HTTP/1.1\r\nHost: probe\r\nX-Pad: ";
     let head = format!(
         "{prefix}{}\r\n\r\n",
@@ -1236,7 +1087,6 @@ async fn request_head_cap_boundary() -> anyhow::Result<()> {
     assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text:?}");
     assert!(text.ends_with("cap-ok"), "{text:?}");
 
-    // One byte over the cap: the connection closes with no HTTP response.
     let head = format!(
         "{prefix}{}\r\n\r\n",
         "x".repeat(MAX_HEAD - prefix.len() - 3)

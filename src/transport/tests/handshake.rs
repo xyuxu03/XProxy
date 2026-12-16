@@ -1,5 +1,3 @@
-//! TCP and WS handshake/roundtrip/framing tests.
-
 use std::time::Duration;
 
 use futures_util::SinkExt as _;
@@ -21,7 +19,7 @@ async fn tcp_roundtrip_and_framing() -> anyhow::Result<()> {
     let mut client = transport.connect(&addr.to_string()).await?;
     assert_eq!(client.framing(), LinkFraming::LengthPrefixed);
     roundtrip(&mut client, b"hello over tcp").await?;
-    roundtrip(&mut client, &[0u8; 70_000]).await?; // > 64 KiB, multi-read
+    roundtrip(&mut client, &[0u8; 70_000]).await?;
     Ok(())
 }
 
@@ -37,20 +35,17 @@ async fn ws_roundtrip_message_framing() -> anyhow::Result<()> {
     let mut client = transport.connect(&format!("ws://{addr}/ws")).await?;
     assert_eq!(client.framing(), LinkFraming::Message);
 
-    // Message-oriented API: one frame per send/recv.
     client.send_frame(b"frame-one").await?;
     let mut buf = bytes::BytesMut::new();
     let n = client.recv_frame(&mut buf).await?;
     assert_eq!(&buf[..n], b"frame-one");
 
-    // Byte-stream API also works (reads never merge two messages).
     roundtrip(&mut client, b"hello over ws").await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn ws_roundtrip_bare_addr_and_default_path() -> anyhow::Result<()> {
-    // `host:port` without a URL must default to ws://host:port/
     let transport = XT::new(LinkConfig::new(TransportMode::Ws))?;
     let listener = transport.bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -88,7 +83,6 @@ async fn ws_padding_roundtrip() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The outbound User-Agent is configurable: custom, default and absent.
 #[tokio::test]
 async fn ws_user_agent_configuration() -> anyhow::Result<()> {
     use std::sync::{Arc, Mutex};
@@ -97,7 +91,6 @@ async fn ws_user_agent_configuration() -> anyhow::Result<()> {
 
     let captured: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
-    // Raw tungstenite server that records the client's User-Agent header.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let capture = captured.clone();
@@ -112,13 +105,11 @@ async fn ws_user_agent_configuration() -> anyhow::Result<()> {
         };
         let ws = accept_hdr_async(sock, callback).await.unwrap();
         let mut ws = ws;
-        // Echo one message back.
         if let Some(Ok(msg)) = ws.next().await {
             let _ = ws.send(msg).await;
         }
     });
 
-    // Custom UA.
     let cfg = LinkConfig {
         user_agent: Some("CustomAgent/9.9".into()),
         ..LinkConfig::new(TransportMode::Ws)
@@ -131,11 +122,9 @@ async fn ws_user_agent_configuration() -> anyhow::Result<()> {
     assert_eq!(&buf, b"ping-payload");
     assert_eq!(captured.lock().unwrap().as_deref(), Some("CustomAgent/9.9"));
 
-    // Default UA is a browser-like string, not a tool fingerprint.
     let cfg = LinkConfig::new(TransportMode::Ws);
     assert!(cfg.user_agent.as_deref().unwrap().contains("Chrome"));
 
-    // `None` must omit the header entirely.
     *captured.lock().unwrap() = None;
     let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr2 = listener2.local_addr()?;
@@ -167,7 +156,6 @@ async fn ws_user_agent_configuration() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Endpoint parsing: URL forms, bare host:port, IPv6, defaults.
 #[test]
 fn endpoint_parsing() {
     use crate::transport::ws::parse_endpoint;
@@ -181,7 +169,7 @@ fn endpoint_parsing() {
     assert_eq!(ep.port, 9000);
 
     let ep = parse_endpoint("example.com", TransportMode::Wss).unwrap();
-    assert_eq!(ep.port, 443); // wss default
+    assert_eq!(ep.port, 443);
     assert_eq!(ep.path, "/");
 
     let ep = parse_endpoint("127.0.0.1:8080", TransportMode::Ws).unwrap();
@@ -191,8 +179,6 @@ fn endpoint_parsing() {
     assert!(parse_endpoint("host:notaport", TransportMode::Ws).is_err());
 }
 
-/// Accept concurrency is bounded: the gate blocks the third accept until a
-/// link is dropped.
 #[tokio::test]
 async fn bounded_accept_concurrency() -> anyhow::Result<()> {
     let cfg = LinkConfig {
@@ -207,20 +193,18 @@ async fn bounded_accept_concurrency() -> anyhow::Result<()> {
     let (l1, peer1) = listener.accept().await?;
     assert!(peer1.ip().is_loopback());
 
-    let _c2 = transport.connect(&addr).await?; // sits in the kernel backlog
+    let _c2 = transport.connect(&addr).await?;
     let accept2 = listener.accept();
     let res = tokio::time::timeout(Duration::from_millis(300), accept2).await;
     assert!(res.is_err(), "accept must be gated by the semaphore");
 
-    drop(l1); // release the permit
+    drop(l1);
     let (l2, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await??;
     drop(l2);
     drop(c1);
     Ok(())
 }
 
-/// WS: the accept-concurrency permit must stay held for the *lifetime* of the
-/// accepted link, not just the accept call.
 #[tokio::test]
 async fn ws_accept_concurrency_bounded_by_link_lifetime() -> anyhow::Result<()> {
     let cfg = LinkConfig {
@@ -231,7 +215,6 @@ async fn ws_accept_concurrency_bounded_by_link_lifetime() -> anyhow::Result<()> 
     let listener = transport.bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?.to_string();
 
-    // c1's handshake only completes once the server accepts it.
     let t1 = transport.clone();
     let a1 = addr.clone();
     let c1 = tokio::spawn(async move { t1.connect(&a1).await });
@@ -239,7 +222,6 @@ async fn ws_accept_concurrency_bounded_by_link_lifetime() -> anyhow::Result<()> 
     c1.await??;
     assert!(l1.is_alive());
 
-    // Second client waits in the backlog; accept stays gated while l1 lives.
     let t2 = transport.clone();
     let a2 = addr.clone();
     let c2 = tokio::spawn(async move { t2.connect(&a2).await });
@@ -250,14 +232,13 @@ async fn ws_accept_concurrency_bounded_by_link_lifetime() -> anyhow::Result<()> 
         "accept must remain gated while the first WS link is alive"
     );
 
-    drop(l1); // the permit travels with the link and frees on drop
+    drop(l1);
     let (l2, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await??;
     assert!(l2.is_alive());
     let _c2 = tokio::time::timeout(Duration::from_secs(2), c2).await??;
     Ok(())
 }
 
-/// WSS: same lifetime-bounded saturation through the TLS path.
 #[tokio::test]
 async fn wss_accept_concurrency_bounded_by_link_lifetime() -> anyhow::Result<()> {
     use crate::transport::config::{TlsClientConfig, TlsServerConfig};
@@ -304,9 +285,6 @@ async fn wss_accept_concurrency_bounded_by_link_lifetime() -> anyhow::Result<()>
     Ok(())
 }
 
-/// WS: a raw TCP client that never sends a handshake is closed by the
-/// handshake deadline; the permit moves on and the next valid client is
-/// accepted.
 #[tokio::test]
 async fn ws_handshake_deadline_closes_stalled_client() -> anyhow::Result<()> {
     let cfg = LinkConfig {
@@ -317,12 +295,9 @@ async fn ws_handshake_deadline_closes_stalled_client() -> anyhow::Result<()> {
     let listener = transport.bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?.to_string();
 
-    // Stalled candidate: connects, sends nothing.
     let mut raw = tokio::net::TcpStream::connect(&addr).await?;
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    // A valid client arrives only after the deadline has elapsed for the
-    // stalled one.
     let t2 = transport.clone();
     let valid = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(600)).await;
@@ -337,7 +312,6 @@ async fn ws_handshake_deadline_closes_stalled_client() -> anyhow::Result<()> {
         "handshake deadline must be honored, accept returned after {elapsed:?}"
     );
 
-    // The stalled connection was closed by the deadline.
     let mut buf = [0u8; 8];
     let closed = tokio::time::timeout(Duration::from_secs(1), raw.read(&mut buf)).await;
     assert!(
@@ -345,16 +319,12 @@ async fn ws_handshake_deadline_closes_stalled_client() -> anyhow::Result<()> {
         "stalled client must be closed, got {closed:?}"
     );
 
-    // The accepted link is the valid client's and works.
     let mut client = valid.await??;
     spawn_link_echo(link);
     roundtrip(&mut client, b"after deadline").await?;
     Ok(())
 }
 
-/// WSS: the handshake deadline covers the TLS accept as well — a client that
-/// completes TCP but never starts TLS is closed, and a real WSS client is
-/// then accepted and works.
 #[tokio::test]
 async fn wss_handshake_deadline_covers_tls_and_upgrade() -> anyhow::Result<()> {
     use crate::transport::config::{TlsClientConfig, TlsServerConfig};
@@ -378,7 +348,6 @@ async fn wss_handshake_deadline_covers_tls_and_upgrade() -> anyhow::Result<()> {
     let listener = transport.bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?.to_string();
 
-    // Stalled candidate: TCP connects, TLS never starts.
     let mut raw = tokio::net::TcpStream::connect(&addr).await?;
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -409,8 +378,6 @@ async fn wss_handshake_deadline_covers_tls_and_upgrade() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Plain WS: a server that accepts TCP but never answers the upgrade must
-/// produce a prompt timeout (not a hang); normal negotiation still works.
 #[tokio::test]
 async fn ws_connect_times_out_when_server_silent() -> anyhow::Result<()> {
     let silent = spawn_silent_tcp_server().await?;
@@ -439,7 +406,6 @@ async fn ws_connect_times_out_when_server_silent() -> anyhow::Result<()> {
         "expected a timeout error, got {err:#}"
     );
 
-    // Normal negotiation is unaffected under the same deadline config.
     let listener = transport.bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?.to_string();
     tokio::spawn(async move {
@@ -454,8 +420,6 @@ async fn ws_connect_times_out_when_server_silent() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// WSS: a server that accepts TCP but never starts TLS must fail promptly at
-/// the same single deadline; a real WSS listener still roundtrips.
 #[tokio::test]
 async fn wss_connect_times_out_when_server_silent() -> anyhow::Result<()> {
     use crate::transport::config::{TlsClientConfig, TlsServerConfig};
@@ -497,7 +461,6 @@ async fn wss_connect_times_out_when_server_silent() -> anyhow::Result<()> {
         "expected a timeout error, got {err:#}"
     );
 
-    // Normal WSS negotiation is unaffected under the same deadline config.
     let listener = transport.bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?.to_string();
     tokio::spawn(async move {

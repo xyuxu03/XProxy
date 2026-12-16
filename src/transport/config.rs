@@ -1,28 +1,17 @@
-//! Configuration types for the transport layer.
-//!
-//! [`LinkConfig`] is the frozen contract struct shared with the core/wire
-//! layers: `mode`, `tls`, `keepalive`, `idle_timeout`, `write_timeout` and
-//! `retry` are contractual field names; the remaining knobs are additive.
-
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::bail;
 
-/// Underlying link technology selected for `bind`/`connect`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TransportMode {
-    /// Raw TCP with keepalive/nodelay; byte-stream framing.
     #[default]
     Tcp,
-    /// WebSocket over plain TCP; one binary message carries one frame.
     Ws,
-    /// WebSocket over TLS (rustls `ring` provider only).
     Wss,
 }
 
 impl TransportMode {
-    /// Parse a CLI-style mode name: `tcp` | `ws` | `wss`.
     pub fn parse(name: &str) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {
             "tcp" => Some(Self::Tcp),
@@ -32,64 +21,37 @@ impl TransportMode {
         }
     }
 
-    /// `true` when the mode terminates TLS on the transport.
     pub fn is_tls(self) -> bool {
         matches!(self, Self::Wss)
     }
 }
 
-/// TLS material, split by role. WSS listeners need `server`, WSS dials need
-/// `client` (or nothing, to trust the embedded webpki roots).
 #[derive(Debug, Clone, Default)]
 pub struct TlsConfig {
-    /// Outbound (dial) TLS policy.
     pub client: Option<TlsClientConfig>,
-    /// Inbound (listener) TLS policy: certificate, key and optional mTLS CA.
     pub server: Option<TlsServerConfig>,
 }
 
-/// Client-side TLS policy for WSS dials.
 #[derive(Debug, Clone, Default)]
 pub struct TlsClientConfig {
-    /// Accept any server certificate (self-signed lab use). Ignored when a
-    /// `fingerprint` is pinned.
     pub skip_verify: bool,
-    /// Extra PEM bundles to trust in addition to the embedded webpki roots.
     pub ca_files: Vec<PathBuf>,
-    /// Trust *only* `ca_files` (drop the embedded public roots).
     pub only_custom_ca: bool,
-    /// SNI / certificate-name override; defaults to the dial host.
     pub server_name: Option<String>,
-    /// SHA-256 fingerprint (hex, `:`/space separated allowed) of the expected
-    /// leaf certificate. When set, chain/name validation is replaced by the pin.
     pub fingerprint: Option<String>,
-    /// Client certificate chain (PEM) for mTLS.
     pub client_cert: Option<PathBuf>,
-    /// Client private key (PEM) for mTLS.
     pub client_key: Option<PathBuf>,
-    /// ALPN list; empty means the default `["http/1.1"]` (WSS requirement).
     pub alpn: Vec<String>,
 }
 
-/// Server-side TLS policy for WSS listeners.
 #[derive(Debug, Clone, Default)]
 pub struct TlsServerConfig {
-    /// Server certificate chain (PEM, leaf first).
     pub cert_file: PathBuf,
-    /// Server private key (PEM, PKCS#8/SEC1/RSA).
     pub key_file: PathBuf,
-    /// When set, request client certificates and validate them against this
-    /// CA bundle (mTLS).
     pub client_ca_file: Option<PathBuf>,
-    /// With `client_ca_file`, request but do not *require* a client cert.
     pub client_cert_optional: bool,
 }
 
-/// Outbound WebSocket message padding. **Off by default.**
-///
-/// When enabled on one side it must be enabled on the peer as well: each
-/// binary message gains `n ∈ [min, max]` pseudo-random trailing bytes whose
-/// final byte encodes `n`, and the receiver strips that suffix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PaddingConfig {
     pub enabled: bool,
@@ -108,7 +70,6 @@ impl Default for PaddingConfig {
 }
 
 impl PaddingConfig {
-    /// Enabled padding with the given inclusive byte range (clamped to 1..=255).
     pub fn enabled(min: u8, max: u8) -> Self {
         let (min, max) = if min == 0 {
             (1, max.max(1))
@@ -123,11 +84,6 @@ impl PaddingConfig {
     }
 }
 
-/// Upstream proxy used for every outbound dial (TCP underlay included).
-///
-/// * `http://` / `https://` — HTTP CONNECT tunnel.
-/// * `socks5://` / `socks5h://` — SOCKS5 (CONNECT only).
-/// * `user:pass@` userinfo enables basic auth (HTTP) or subnegotiation (SOCKS5).
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProxyConfig {
     pub url: String,
@@ -138,11 +94,6 @@ impl ProxyConfig {
         Self { url: url.into() }
     }
 
-    /// Validate a proxy URL and return the configuration used for dials.
-    ///
-    /// Accepted schemes are `http`, `https`, `socks5` and `socks5h`; userinfo
-    /// is optional. The raw URL is kept for authentication, while its `Debug`
-    /// representation is redacted.
     pub fn parse(url: impl Into<String>) -> anyhow::Result<Self> {
         let url = url.into();
         super::proxy::validate_proxy_url(&url)?;
@@ -150,12 +101,6 @@ impl ProxyConfig {
     }
 }
 
-/// Redact userinfo (user:password) from a proxy URL for logs, errors and
-/// `Debug` output; scheme and host remain useful for diagnostics. The raw URL
-/// is preserved in [`ProxyConfig::url`] for actual authentication.
-///
-/// Only an `@` inside the scheme's authority (before the first `/`, `?` or
-/// `#`) is treated as userinfo, so `@` in a path or query is untouched.
 pub(crate) fn redact_url(url: &str) -> String {
     let Some(scheme_end) = url.find("://") else {
         return url.to_string();
@@ -177,25 +122,18 @@ pub(crate) fn redact_url(url: &str) -> String {
 
 impl std::fmt::Debug for ProxyConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never render raw credentials: `user:pass@` is replaced wholesale.
         f.debug_struct("ProxyConfig")
             .field("url", &redact_url(&self.url))
             .finish()
     }
 }
 
-/// Reconnect policy used by [`crate::transport::Supervisor`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct RetryPolicy {
-    /// First backoff step.
     pub initial: Duration,
-    /// Backoff ceiling.
     pub max: Duration,
-    /// Multiplicative growth per failed attempt.
     pub factor: f64,
-    /// Uniform relative jitter, e.g. `0.2` → delay ∈ base·[0.8, 1.2].
     pub jitter: f64,
-    /// Give up after this many *consecutive* failed dials (`None` = retry forever).
     pub max_attempts: Option<u32>,
 }
 
@@ -212,7 +150,6 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
-    /// Deterministic backoff (no jitter) for attempt `n` (1-based).
     pub fn base_delay(&self, attempt: u32) -> Duration {
         if attempt <= 1 {
             return self.initial;
@@ -224,20 +161,13 @@ impl RetryPolicy {
     }
 }
 
-/// Fake HTTP backend served to non-Upgrade requests on WS/WSS listeners so a
-/// drive-by scanner sees an ordinary site — no version, health or product
-/// fingerprint is ever emitted. With `backend` set, non-Upgrade requests are
-/// reverse-proxied to that real plain-HTTP origin instead of the static page.
 #[derive(Debug, Clone)]
 pub struct DecoyConfig {
     pub enabled: bool,
     pub status: u16,
     pub content_type: String,
     pub body: String,
-    /// Extra headers appended verbatim (`"Name: value"` pairs).
     pub extra_headers: Vec<(String, String)>,
-    /// Real decoy backend (`http://host:port`). `None` keeps the static page;
-    /// the static path is byte-identical to the pre-backend behavior.
     pub backend: Option<DecoyBackend>,
 }
 
@@ -260,12 +190,6 @@ impl Default for DecoyConfig {
     }
 }
 
-/// Upstream target for real decoy reverse proxying: a plain-HTTP authority.
-///
-/// v1 accepts only `http://host[:port]` with no path, query, fragment or
-/// userinfo: the proxy forwards whatever request target the client sent, so a
-/// fixed base path would be an extra (untested) rewrite semantic. `https://`
-/// backends are rejected for now (no TLS-to-backend leg exists yet).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecoyBackend {
     pub host: String,
@@ -273,8 +197,6 @@ pub struct DecoyBackend {
 }
 
 impl DecoyBackend {
-    /// Parse and validate a `--decoy-backend` URL. All failures are usage
-    /// errors (CLI exit 2), never runtime conditions.
     pub fn parse(url: &str) -> anyhow::Result<Self> {
         const SCHEME: &str = "http://";
         if !url.to_ascii_lowercase().starts_with(SCHEME) {
@@ -297,8 +219,6 @@ impl DecoyBackend {
             })?;
             let host = &stripped[..close];
             let after = &stripped[close + 1..];
-            // Only an optional `:port` may follow the closing bracket; any
-            // other trailing bytes are rejected instead of silently dropped.
             let port = match after.strip_prefix(':') {
                 Some(p) => {
                     if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
@@ -312,7 +232,6 @@ impl DecoyBackend {
                     bail!("decoy backend {url:?} has trailing garbage after the bracketed host")
                 }
             };
-            // A bracketed authority must be a real IPv6 address.
             host.parse::<std::net::Ipv6Addr>().map_err(|_| {
                 anyhow::anyhow!("decoy backend {url:?} does not contain a valid IPv6 address")
             })?;
@@ -342,10 +261,6 @@ impl DecoyBackend {
     }
 }
 
-/// Hostnames are restricted to letters, digits, dots, dashes and underscores:
-/// spaces, control characters, backslashes and separators never appear in a
-/// valid authority and must not be smuggled into a dial target or a generated
-/// Host header. Bracketed authorities are validated as IPv6 instead.
 fn validate_hostname(host: &str, url: &str) -> anyhow::Result<()> {
     if host.is_empty() {
         bail!("decoy backend {url:?} has an empty host");
@@ -359,41 +274,21 @@ fn validate_hostname(host: &str, url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Full transport configuration. The first six fields are the frozen contract.
 #[derive(Debug, Clone)]
 pub struct LinkConfig {
-    /// TCP, WS or WSS.
     pub mode: TransportMode,
-    /// TLS material for WSS (client and/or server halves).
     pub tls: TlsConfig,
-    /// TCP keepalive probe interval (`None` disables; default 30 s).
     pub keepalive: Option<Duration>,
-    /// Close a link when the read side is silent for this long (`None` = off).
     pub idle_timeout: Option<Duration>,
-    /// Fail a write that cannot complete in time (`None` = off).
     pub write_timeout: Option<Duration>,
-    /// Reconnect policy handed to the supervisor. `None` means the runtime or
-    /// caller applies its default policy; it is not a blanket "no retries"
-    /// switch.
     pub retry: Option<RetryPolicy>,
-    /// Per-dial timeout (default 10 s).
     pub connect_timeout: Option<Duration>,
-    /// Deadline for the entire accepted TLS + WebSocket classification/upgrade
-    /// path, from the accepted TCP connection to a usable [`crate::transport::Link`]
-    /// (default 10 s; `None` disables). A candidate that exceeds it is closed
-    /// and the accept-concurrency permit moves on.
     pub handshake_timeout: Option<Duration>,
-    /// Maximum simultaneously open accepted links per listener (default 1024).
     pub accept_concurrency: usize,
-    /// Outbound `User-Agent` header; `None` omits the header entirely.
     pub user_agent: Option<String>,
-    /// WebSocket message padding (off by default).
     pub padding: PaddingConfig,
-    /// Upstream HTTP CONNECT / SOCKS5 proxy for outbound dials.
     pub proxy: Option<ProxyConfig>,
-    /// Decoy HTTP backend on WS/WSS listeners (on by default).
     pub decoy: DecoyConfig,
-    /// Cap on a single inbound WS message (default 8 MiB).
     pub ws_max_message_size: usize,
 }
 
@@ -419,7 +314,6 @@ impl Default for LinkConfig {
 }
 
 impl LinkConfig {
-    /// Config for the given mode with library defaults.
     pub fn new(mode: TransportMode) -> Self {
         Self {
             mode,
@@ -427,13 +321,6 @@ impl LinkConfig {
         }
     }
 
-    /// Validate and normalize a dial address for this mode.
-    ///
-    /// * TCP: bare `host:port` only (CLI canonicalization stays in the CLI).
-    /// * WS/WSS: `ws(s)://host[:port][/path]` is validated and returned
-    ///   verbatim (the path is preserved for the handshake); a bare
-    ///   `host:port` is canonicalized (IPv6 bracketed, default port applied);
-    ///   mismatched or unknown schemes are rejected.
     pub fn normalize_connect_address(&self, addr: &str) -> anyhow::Result<String> {
         let addr = addr.trim();
         if addr.is_empty() {
@@ -453,7 +340,6 @@ impl LinkConfig {
                     _ => "wss://",
                 };
                 if lower.starts_with(wanted) {
-                    // Full URL: validate host/port/path, preserve as written.
                     let ep = super::ws::parse_endpoint(addr, self.mode)?;
                     if ep.port == 0 {
                         bail!("port must be between 1 and 65535");
@@ -469,7 +355,6 @@ impl LinkConfig {
                         "unsupported scheme in connect address (want {wanted}host[:port][/path] or bare host:port)"
                     );
                 } else {
-                    // Bare host:port: parse, then canonicalize like the CLI.
                     let ep = super::ws::parse_endpoint(addr, self.mode)?;
                     if ep.port == 0 {
                         bail!("port must be between 1 and 65535");
@@ -484,8 +369,6 @@ impl LinkConfig {
         }
     }
 
-    /// Listener addresses are always plain `host:port` for every mode; the
-    /// scheme lives in the mode, not the address.
     pub fn validate_listen_address(&self, addr: &str) -> anyhow::Result<()> {
         if !matches!(self.mode, TransportMode::Tcp) && addr.contains("://") {
             bail!("listen address must be host:port without a URL scheme");
@@ -493,13 +376,8 @@ impl LinkConfig {
         Ok(())
     }
 
-    /// Plausibility checks; cheap, called on `bind`/`connect`.
     pub fn validate(&self) -> anyhow::Result<()> {
-        if self.mode.is_tls() {
-            // A WSS listener must present a certificate; a WSS dial may rely
-            // on the embedded roots, so only the server half is mandatory.
-            // (Enforced where it is used: `bind`.)
-        }
+        if self.mode.is_tls() {}
         if self.accept_concurrency == 0 {
             anyhow::bail!("accept_concurrency must be > 0");
         }
@@ -515,9 +393,6 @@ impl LinkConfig {
     }
 }
 
-/// Default outbound `User-Agent`: deliberately indistinguishable from a common
-/// browser so the WS handshake does not fingerprint the tool. Override or set
-/// `user_agent: None` to send no header at all.
 pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
      AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
@@ -534,7 +409,6 @@ mod tests {
         assert!(dbg.contains("[redacted]"), "{dbg}");
         assert!(dbg.contains("1.2.3.4:1080"), "{dbg}");
 
-        // The raw URL is preserved for real authentication.
         assert_eq!(cfg.url, "socks5://alice:s3cret@1.2.3.4:1080");
     }
 

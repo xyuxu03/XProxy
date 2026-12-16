@@ -1,8 +1,3 @@
-//! Real `xproxy ctl port-reuse` E2E over a loopback trigger receiver.
-//!
-//! The trigger path only exists on Linux (it arms iptables rules); the
-//! refusal behaviour of other platforms is covered by the lib tests.
-
 #![cfg(target_os = "linux")]
 
 use std::process::{Output, Stdio};

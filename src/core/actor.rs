@@ -1,9 +1,3 @@
-//! Topology actor (design-v3 §7.1: registries are owned by actors).
-//!
-//! The frozen [`Topology`] struct is the pure state machine; this module
-//! wraps it in a supervised actor task with a bounded command channel. Every
-//! command has a reply deadline, so no caller can wait forever.
-
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
@@ -11,7 +5,6 @@ use tokio::sync::{mpsc, oneshot};
 use crate::core::topo::{Sync, TopoEntry, Topology, TopologySnapshot};
 use crate::core::{Error, PeerId, Result};
 
-/// How long a topology command may take before giving up.
 const TOPO_TIMEOUT: Duration = Duration::from_secs(5);
 
 enum TopoCmd {
@@ -60,53 +53,43 @@ enum TopoCmd {
         id: PeerId,
         label: Option<String>,
     },
-    /// Stop the actor: the reply is the actor's final act (see
-    /// [`TopologyHandle::shutdown`]).
     Shutdown {
         reply: oneshot::Sender<()>,
     },
 }
 
-/// Result of registering a downstream link.
 #[derive(Debug, Clone)]
 pub struct LinkUpResult {
     pub epoch: u64,
-    /// The table content changed (caller should resync the network).
     pub changed: bool,
 }
 
-/// Result of a link going down: everything pruned below it.
 #[derive(Debug, Clone)]
 pub struct LinkDownResult {
     pub epoch: u64,
     pub pruned: Vec<PeerId>,
 }
 
-/// Result of an upstream subtree merge.
 #[derive(Debug, Clone)]
 pub struct MergeResult {
     pub epoch: u64,
     pub changed: bool,
 }
 
-/// Handle to the topology actor. Cheap to clone.
 #[derive(Clone)]
 pub struct TopologyHandle {
     tx: mpsc::Sender<TopoCmd>,
 }
 
 impl TopologyHandle {
-    /// Hub side: authoritative root.
     pub fn spawn_root(own: PeerId) -> Self {
         Self::spawn(Topology::new_root(own))
     }
 
-    /// Edge side: attaches rootward via `uplink`.
     pub fn spawn_node(own: PeerId, uplink: PeerId) -> Self {
         Self::spawn(Topology::new_node(own, uplink))
     }
 
-    /// Edge side before the uplink is chosen (driver attaches later).
     pub fn spawn_detached(own: PeerId) -> Self {
         Self::spawn(Topology::new_detached(own))
     }
@@ -117,7 +100,6 @@ impl TopologyHandle {
         TopologyHandle { tx }
     }
 
-    /// Next hop toward `dst` (see [`Topology::route_next`]).
     pub async fn route_next(&self, dst: PeerId) -> Result<Option<PeerId>> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -127,7 +109,6 @@ impl TopologyHandle {
         call(rx).await
     }
 
-    /// Full local snapshot (CLI / operator API).
     pub async fn snapshot(&self) -> Result<TopologySnapshot> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -138,7 +119,6 @@ impl TopologyHandle {
         Ok(snap)
     }
 
-    /// The authoritative broadcast payload (hub only).
     pub async fn broadcast_payload(&self) -> Result<Sync> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -148,7 +128,6 @@ impl TopologyHandle {
         call(rx).await
     }
 
-    /// The subtree report this node sends rootward on changes (edge only).
     pub async fn subtree_report(&self) -> Result<Vec<TopoEntry>> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -167,8 +146,6 @@ impl TopologyHandle {
         call(rx).await
     }
 
-    /// Point an edge topology rootward (called when the parent link comes
-    /// up, or None resets it).
     pub async fn set_uplink(&self, uplink: Option<PeerId>) -> Result<()> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -179,7 +156,6 @@ impl TopologyHandle {
         Ok(())
     }
 
-    /// Register a downstream child link coming up.
     pub async fn link_up_child(
         &self,
         child: PeerId,
@@ -197,7 +173,6 @@ impl TopologyHandle {
         call(rx).await
     }
 
-    /// A link went down; returns everything pruned with it.
     pub async fn link_down(&self, peer: PeerId) -> Result<LinkDownResult> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -207,7 +182,6 @@ impl TopologyHandle {
         call(rx).await
     }
 
-    /// Hub: merge a subtree report that arrived via a direct child link.
     pub async fn merge_subtree(
         &self,
         child: PeerId,
@@ -225,7 +199,6 @@ impl TopologyHandle {
         call(rx).await
     }
 
-    /// Apply a broadcast snapshot (downstream direction).
     pub async fn apply_sync(&self, sync: Sync) -> Result<()> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -235,7 +208,6 @@ impl TopologyHandle {
         call(rx).await?
     }
 
-    /// Hub: raise the authoritative epoch (e.g. after pruning).
     pub async fn bump_epoch(&self) -> Result<u64> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -245,7 +217,6 @@ impl TopologyHandle {
         call(rx).await
     }
 
-    /// Attach a display/route label to a known node.
     pub async fn set_entry_label(&self, id: PeerId, label: Option<String>) -> Result<()> {
         self.tx
             .send(TopoCmd::SetEntryLabel { id, label })
@@ -253,34 +224,11 @@ impl TopologyHandle {
             .map_err(actor_gone)
     }
 
-    /// Stop the actor idempotently and await its completion.
-    ///
-    /// The reply this waits for is the actor's **final act**: once `Ok`
-    /// resolves, no further command is processed and the actor task is on
-    /// its way out. Table state frozen at that point is exactly the state
-    /// of the last acknowledged command.
-    ///
-    /// Idempotence and races: a second (or concurrent, from another handle
-    /// clone) shutdown sees either a closed channel or a dropped reply —
-    /// both mean "already stopped" and resolve `Ok` harmlessly. Commands a
-    /// caller managed to enqueue behind this shutdown observe the stop
-    /// immediately: the channel teardown drops their reply channels, so
-    /// they fail with an honest [`Error::Topology`] the moment the actor
-    /// exits — never by hanging until the reply deadline.
-    ///
-    /// The only failure mode is an actor that is alive but never answers
-    /// within [`TOPO_TIMEOUT`] — surfaced as [`Error::Timeout`], not a
-    /// hang.
     pub async fn shutdown(&self) -> Result<()> {
         let (reply, rx) = oneshot::channel();
         if self.tx.send(TopoCmd::Shutdown { reply }).await.is_err() {
-            // The channel is gone: a previous shutdown already stopped the
-            // actor. Idempotent success.
             return Ok(());
         }
-        // Await the actor's final reply. A dropped reply means the exit
-        // already happened (a racing shutdown from another clone won the
-        // mailbox) — the very state we asked for, so idempotent success.
         match tokio::time::timeout(TOPO_TIMEOUT, rx).await {
             Ok(Ok(())) | Ok(Err(_)) => Ok(()),
             Err(_) => Err(Error::Timeout(TOPO_TIMEOUT)),
@@ -351,7 +299,6 @@ async fn run_actor(mut topo: Topology, mut rx: mpsc::Receiver<TopoCmd>) {
                 match topo.merge_subtree(child, &entries) {
                     Ok(()) => {
                         let mut after = topo.snapshot().entries;
-                        // Compare content (membership + parents + labels).
                         before_sort(&mut after);
                         let mut b = before;
                         before_sort(&mut b);
@@ -379,10 +326,6 @@ async fn run_actor(mut topo: Topology, mut rx: mpsc::Receiver<TopoCmd>) {
                 topo.set_entry_label(id, label);
             }
             TopoCmd::Shutdown { reply } => {
-                // The reply is the actor's final act: after it, no further
-                // command is processed. Everything queued behind this
-                // command fails fast (its reply channel is dropped with
-                // the receiver) instead of hanging on the reply deadline.
                 let _ = reply.send(());
                 tracing::debug!("topology actor stopping by request");
                 break;
@@ -429,11 +372,6 @@ mod tests {
         assert_eq!(topo.route_next(pid(2)).await.unwrap(), None);
     }
 
-    /// Real shutdown semantics: acknowledged table state stays exactly as
-    /// it was at stop time, shutdown resolves (the reply is the actor's
-    /// final act), a second shutdown is harmless, and every handle call
-    /// afterwards fails HONESTLY and promptly — a closed channel or a
-    /// dropped reply, never a hang on the reply deadline.
     #[tokio::test]
     async fn shutdown_stops_the_actor_idempotently_and_later_calls_fail_fast() {
         let topo = TopologyHandle::spawn_detached(pid(7));
@@ -453,8 +391,6 @@ mod tests {
         .await
         .unwrap();
 
-        // Freeze and check the observable state before stopping: the
-        // table reflects exactly the commands that completed.
         let before = topo.snapshot().await.unwrap();
         assert_eq!(before.own, pid(7));
         let e8 = before
@@ -472,18 +408,14 @@ mod tests {
         assert_eq!(e9.parent, Some(pid(8)));
         assert_eq!(e9.label.as_deref(), Some("edge@deep"));
 
-        // Shutdown resolves — awaiting the actor's completion.
         topo.shutdown()
             .await
             .expect("shutdown resolves with the actor's completion");
 
-        // Idempotent: a second shutdown is a harmless no-op.
         topo.shutdown()
             .await
             .expect("a second shutdown is a no-op success");
 
-        // Every subsequent call fails honestly and FAST (closed channel /
-        // dropped reply), well inside the reply deadline — never a hang.
         let started = std::time::Instant::now();
         assert!(matches!(
             topo.route_next(pid(8)).await,

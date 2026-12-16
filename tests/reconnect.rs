@@ -1,5 +1,3 @@
-//! Real single-hop SOCKS reconnect and tunnel recovery E2E test.
-
 mod common;
 
 use std::future::Future;

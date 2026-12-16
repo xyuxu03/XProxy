@@ -1,10 +1,3 @@
-//! Real single-hop SOCKS5 half-close test over the xproxy binaries.
-//!
-//! A SOCKS client that shuts down its write half after sending the request
-//! must still receive the response and then EOF, and the target must observe
-//! the client FIN. Without FIN propagation in both pump directions the
-//! client and target read halves deadlock and the hub/edge sockets leak.
-
 mod common;
 
 use std::process::Stdio;
@@ -75,8 +68,6 @@ async fn socks_half_close_propagates_in_both_directions() {
                 .expect("write HTTP response");
             stream.shutdown().await.expect("shutdown target write half");
 
-            // The client half-closed after its request; its FIN must reach
-            // the target socket, otherwise this read never completes.
             let mut sink = [0u8; 64];
             let result = loop {
                 match stream.read(&mut sink).await {
@@ -148,8 +139,6 @@ async fn socks_half_close_propagates_in_both_directions() {
         stream
             .write_all(b"GET /half-close HTTP/1.1\r\nHost: half-close\r\nConnection: close\r\n\r\n")
             .await?;
-        // Half-close: the target/proxy must still deliver the response and
-        // then EOF. A client that never half-closes would hide the bug.
         stream.shutdown().await?;
         let mut response = Vec::new();
         stream.read_to_end(&mut response).await?;

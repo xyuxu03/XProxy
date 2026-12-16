@@ -1,13 +1,3 @@
-//! Operator services: SOCKS5, `forward local` / `forward remote` starts,
-//! extra `bind` listeners, outbound `dial` and the ssh pivot.
-//!
-//! Correlation contract (mirrors exec/file push): every supervised pumped
-//! session is keyed by the *actual* `OpenAck.stream_id` of
-//! `NodeDriver::open_target` — nothing is registered against a locally
-//! preallocated id, so a refused open leaves no orphan row and
-//! activate/cancel/cancel_by_peer always manage the real executor-side
-//! session.
-
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -23,10 +13,6 @@ use crate::wire::driver::NodeDriver;
 use crate::wire::pump::pump_tcp;
 
 impl HubRuntime {
-    // --- tunnel starts -------------------------------------------------------
-
-    /// `proxy socks`: hub listens `listen`; each CONNECT dials the target
-    /// through the selected edge (resolved per connection).
     pub async fn start_socks(
         self: &Arc<Self>,
         listen: SocketAddr,
@@ -61,8 +47,6 @@ impl HubRuntime {
         Ok(t)
     }
 
-    /// `forward local <rhost> <rport> <lport>` (§4.4): hub listens `lport`;
-    /// traffic dials `rhost:rport` through the selected edge.
     pub async fn start_forward_local(
         self: &Arc<Self>,
         rhost: &str,
@@ -111,9 +95,6 @@ impl HubRuntime {
         Ok(t)
     }
 
-    /// `forward remote <lhost> <lport> <rport>` (§4.4): the edge binds
-    /// `rport`; accepted connections dial back `lhost:lport` through this
-    /// hub, which only pumps after the OpenAck.
     pub async fn start_forward_remote(
         self: &Arc<Self>,
         lhost: IpAddr,
@@ -150,7 +131,6 @@ impl HubRuntime {
         Ok(t)
     }
 
-    /// `bind <port>`: an extra hub link listener more edges can attach to.
     pub async fn start_bind(self: &Arc<Self>, port: u16) -> Result<TunnelInfo> {
         let listen = format!("0.0.0.0:{port}");
         let listener = TcpListener::bind(&listen)
@@ -168,7 +148,6 @@ impl HubRuntime {
         Ok(t)
     }
 
-    /// `dial host port`: hub connects out to an edge listener.
     pub async fn dial_edge(self: &Arc<Self>, addr: &str) -> Result<NodeRecord> {
         let io = tokio::net::TcpStream::connect(addr)
             .await
@@ -179,7 +158,6 @@ impl HubRuntime {
             .attach(io, true)
             .await
             .map_err(|e| Error::Auth(format!("attach {addr}: {e}")))?;
-        // The on_link_up hook ran inside attach, so the registry row exists.
         let id = sess.peer_id();
         self.inner
             .nodes
@@ -190,10 +168,6 @@ impl HubRuntime {
             .ok_or_else(|| Error::Topology("attach succeeded but node unregistered".into()))
     }
 
-    /// `ssh` pivot: spawn `ssh -W 127.0.0.1:<dport> ...` and attach the
-    /// resulting pipe as a child link to an edge listening on the ssh side.
-    /// Key file (or the agent) authenticates; passwords need an askpass
-    /// helper and are rejected here with a usage error.
     pub async fn ssh_pivot(
         self: &Arc<Self>,
         user: &str,
@@ -203,18 +177,10 @@ impl HubRuntime {
         key: Option<&str>,
         _password: Option<&str>,
     ) -> Result<NodeRecord> {
-        // The public command always delegates to the system `ssh`; the
-        // path is only injectable through the internal helper for the
-        // pivot lifecycle tests (no PATH mutation anywhere).
         self.ssh_pivot_with("ssh", user, host, ssh_port, dport, key, _password)
             .await
     }
 
-    /// The pivot with an explicit ssh program path — the public
-    /// [`Self::ssh_pivot`] always passes "ssh"; tests inject a fake
-    /// absolute path instead of touching process-wide PATH. Narrow
-    /// allow: grouping the arguments would churn the frozen public
-    /// signature whose shape this helper mirrors 1:1.
     #[allow(clippy::too_many_arguments)]
     async fn ssh_pivot_with(
         self: &Arc<Self>,
@@ -226,10 +192,6 @@ impl HubRuntime {
         key: Option<&str>,
         _password: Option<&str>,
     ) -> Result<NodeRecord> {
-        // System OpenSSH, `ssh -W` only: a one-shot stdio tunnel, no PTY
-        // and no interactive shell. The child is scope-managed by the
-        // platform layer (own process group / Job Object): killing the
-        // transport that owns it tears the whole ssh tree down.
         let mut command = tokio::process::Command::new(ssh_program);
         command.arg("-W").arg(format!("127.0.0.1:{dport}"));
         command.arg("-p").arg(ssh_port.to_string());
@@ -253,18 +215,12 @@ impl HubRuntime {
             };
             Error::Transport(format!("ssh spawn: {e}{hint}"))
         })?;
-        // A missing pipe is a failed setup: returning drops the child,
-        // and the platform drop guard kills its tree — no ssh lingers.
         let stdin = child
             .take_stdin()
             .ok_or_else(|| Error::Transport("ssh stdin missing".into()))?;
         let stdout = child
             .take_stdout()
             .ok_or_else(|| Error::Transport("ssh stdout missing".into()))?;
-        // Read from ssh stdout, write to ssh stdin: the raw tunneled
-        // stream. The io owns the scoped ssh child: a failed handshake
-        // drops it here, a live link carries it until teardown — either
-        // way the ssh tree dies with the transport, never after it.
         let io = IoPair::with_child(stdout, stdin, child);
         let sess = self
             .inner
@@ -322,7 +278,6 @@ async fn socks_conn(
         .await
         .map_err(|e| format!("{e}"))?;
 
-    // --- greeting (RFC1928, no-auth only) ---
     let mut hdr = [0u8; 2];
     sock.read_exact(&mut hdr).await?;
     if hdr[0] != 0x05 {
@@ -332,7 +287,6 @@ async fn socks_conn(
     sock.read_exact(&mut methods).await?;
     sock.write_all(&[0x05, 0x00]).await?;
 
-    // --- request ---
     let mut req = [0u8; 4];
     sock.read_exact(&mut req).await?;
     if req[1] != 0x01 {
@@ -376,12 +330,6 @@ async fn socks_conn(
         other => return Err(format!("unsupported socks atyp {other}").into()),
     };
 
-    // --- connect through the remote node ---
-    // Correlation: the supervised row is keyed by the wire id the
-    // executor actually OpenAcked (`ack.stream_id` of `open_target`);
-    // nothing is registered before the ack, so a refused open leaves no
-    // orphan row, and activate/cancel/cancel_by_peer all manage the real
-    // executor-side session (same contract as exec / file push).
     match runtime
         .driver()
         .open_target(node.id, StreamKind::Connect, &target)
@@ -389,9 +337,6 @@ async fn socks_conn(
     {
         Ok((ack, Some(stream))) => {
             let sid = ack.stream_id;
-            // Register + activate the row (id = the wire id) and take the
-            // cancel guard bound to it. On failure the remote session is
-            // closed by the helper; answer the client honestly.
             let guard = match runtime
                 .supervise_pumped_session(
                     sid,
@@ -472,10 +417,6 @@ async fn fwdlocal_conn(
         .resolve_tunnel_node(&pin.0, pin.1)
         .await
         .map_err(|e| format!("{e}"))?;
-    // Correlation: the supervised row is keyed by the wire id the executor
-    // actually OpenAcked (`ack.stream_id`); nothing is registered before
-    // the ack, so a refused open leaves no orphan row and cleanup manages
-    // the real executor-side session.
     match runtime
         .driver()
         .open_target(node.id, StreamKind::Connect, &target)
@@ -501,7 +442,6 @@ async fn fwdlocal_conn(
     }
 }
 
-/// Accept loop for extra hub link listeners (`bind`).
 pub async fn accept_links(driver: Arc<NodeDriver>, listener: TcpListener, mut guard: CancelGuard) {
     loop {
         tokio::select! {
@@ -522,19 +462,9 @@ pub async fn accept_links(driver: Arc<NodeDriver>, listener: TcpListener, mut gu
     }
 }
 
-/// Two-way adapter around a (read-half, write-half) pair of tokio IO —
-/// used by the ssh pivot (`ssh -W` exposes the tunnel over stdin/stdout).
-///
-/// The pair can carry the scoped child behind the halves: the transport
-/// then owns the ssh process, and every transport end state — failed
-/// handshake, torn-down link, plain drop — takes the ssh tree with it
-/// through the platform drop guard.
 pub struct IoPair<R, W> {
     r: R,
     w: W,
-    /// Held for drop ownership only: dropping the transport kills the
-    /// scoped ssh tree through the platform drop guard. Never read on
-    /// purpose — the field exists to tie the lifetime.
     #[allow(dead_code)]
     child: Option<crate::platform::process::Child>,
 }
@@ -544,8 +474,6 @@ impl<R, W> IoPair<R, W> {
         IoPair { r, w, child: None }
     }
 
-    /// Carry `child` with the transport: it is killed when the transport
-    /// object is dropped (link teardown parks nothing behind).
     pub fn with_child(r: R, w: W, child: crate::platform::process::Child) -> Self {
         IoPair {
             r,
@@ -565,7 +493,7 @@ where
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        let this = &mut *self; // IoPair: Unpin when its halves are
+        let this = &mut *self;
         tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut this.r), cx, buf)
     }
 }
@@ -610,20 +538,9 @@ mod tests {
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// Unix/Linux: a failed `ssh` pivot handshake must not leak the ssh
-    /// process tree. The production path runs end to end with a *real*
-    /// scoped child: a fake `ssh` injected as an absolute program path
-    /// (the process-wide PATH stays untouched, so parallel tests in the
-    /// same process are unaffected) stays silent (holds the pipes,
-    /// never speaks Noise), the attach times out at the real handshake
-    /// budget, and the fake's whole tree — one extra backgrounded
-    /// `sleep` included, so only the group kill can clean it — must be
-    /// gone afterwards. The transport drop guard does the killing; no
-    /// explicit cleanup runs.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn ssh_pivot_attach_failure_kills_the_ssh_process_tree() {
-        /// /proc cmdline scanner, same probe as the fileops tree tests.
         fn marker_alive(marker: &str) -> bool {
             let dir = match std::fs::read_dir("/proc") {
                 Ok(d) => d,
@@ -650,8 +567,6 @@ mod tests {
             line!()
         ));
         std::fs::create_dir_all(&base).expect("create fake bin dir");
-        // A marker namespace distinct from the fileops tree tests (also
-        // pid-derived), so parallel lib tests can never collide probes.
         let marker = format!("999888777.{}", std::process::id());
         let fake = base.join("ssh");
         std::fs::write(
@@ -671,12 +586,6 @@ mod tests {
         let link = testkit::boot_with_executor("edge@sshfail").await;
         let rt = link.rt.clone();
 
-        // The fake ssh never answers: the attach dies at the real
-        // handshake budget with Error::Auth (the pivot's classification
-        // of a failed tunnel bring-up). The fake is injected as an
-        // absolute program path through the internal helper — the
-        // process-wide PATH is never touched, so parallel tests are
-        // unaffected.
         let result = tokio::time::timeout(
             Duration::from_secs(30),
             rt.ssh_pivot_with(
@@ -697,11 +606,6 @@ mod tests {
             "expected the pivot's attach classification, got {error:?}"
         );
 
-        // The transport drop (inside the failed attach) must have killed
-        // the whole fake ssh tree through the platform drop guard: the
-        // sleeps carry the marker in argv, so /proc tells the truth.
-        // Bounded poll: reaping a signalled tree is init-fast but not
-        // instantaneous.
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if !marker_alive(&marker) {
@@ -718,13 +622,6 @@ mod tests {
         let _ = link.session;
     }
 
-    /// A client-reachable twin of a tunnel's bound listener address.
-    ///
-    /// `forward local` binds `0.0.0.0:<port>` (production behaviour, kept
-    /// verbatim in the tunnel detail), but Windows refuses to connect to
-    /// an unspecified address (WSAEADDRNOTAVAIL) where Linux treats it as
-    /// loopback. The test client maps the unspecified bind to its
-    /// loopback twin; the listener itself is untouched.
     fn reachable(addr: SocketAddr) -> SocketAddr {
         match addr.ip() {
             IpAddr::V4(v4) if v4.is_unspecified() => {
@@ -737,7 +634,6 @@ mod tests {
         }
     }
 
-    /// The supervised rows of a given kind currently in the hub's table.
     async fn rows_of(rt: &Arc<HubRuntime>, kind: SessionKind) -> Vec<crate::core::SessionView> {
         rt.driver()
             .table()
@@ -748,7 +644,6 @@ mod tests {
             .collect()
     }
 
-    /// Poll (bounded) until `check` passes over the rows of `kind`.
     async fn await_rows<F>(rt: &Arc<HubRuntime>, kind: SessionKind, what: &str, check: F)
     where
         F: Fn(&[crate::core::SessionView]) -> bool,
@@ -764,11 +659,6 @@ mod tests {
         }
     }
 
-    /// A gated executor for pumped Connect flows: it reports the Open's req
-    /// (pre-ack observation point), holds the window open until the test
-    /// releases the permit, then adopts the production order (data stream
-    /// first, ack second) and keeps the stream open until the test's
-    /// close signal — pinning the supervised row in-flight observably.
     async fn gated_connect_executor(
         session: crate::wire::session::PeerSession,
         inc_rx: tokio::sync::mpsc::Receiver<crate::wire::session::Incoming>,
@@ -781,8 +671,6 @@ mod tests {
             let ControlMsg::Open(open) = inc.env.msg else {
                 continue;
             };
-            // Pre-ack observation point: the origin is parked in
-            // open_target, so the caller can prove nothing is registered.
             let _ = open_seen_tx.send(open.req).await;
             let _ = permit_rx.recv().await;
             let held = session
@@ -802,17 +690,12 @@ mod tests {
                 })
                 .await
                 .expect("executor acks");
-            // Held open (in-flight) until the test releases the close.
             close_rx.recv().await;
             drop(held);
             break;
         }
     }
 
-    /// SOCKS correlation through the production listener: nothing is
-    /// registered before the executor's OpenAck; exactly one Socks row is
-    /// in flight, keyed by the REAL OpenAck stream id (the req the
-    /// executor saw); ending the data stream removes it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
     async fn socks_rows_track_the_real_openack_sid_and_cleanup_removes_them() {
         let link = testkit::boot_with_executor("edge@socks").await;
@@ -841,7 +724,6 @@ mod tests {
             ))
         };
 
-        // SOCKS5 client handshake + CONNECT request.
         let mut client = tokio::net::TcpStream::connect(bound)
             .await
             .expect("client connects to the socks listener");
@@ -857,8 +739,6 @@ mod tests {
             .await
             .expect("connect request");
 
-        // The executor now holds the window pre-ack: no preallocated row
-        // may exist (the old defect registered one here).
         let req = tokio::time::timeout(Duration::from_secs(4), open_seen_rx.recv())
             .await
             .expect("open reaches the executor")
@@ -880,7 +760,6 @@ mod tests {
             "client sees success once the ack landed"
         );
 
-        // In flight: exactly one activated Socks row keyed by the REAL sid.
         await_rows(
             &rt,
             SessionKind::Socks,
@@ -889,8 +768,6 @@ mod tests {
         )
         .await;
 
-        // Cleanup: the executor's stream ends (and with it the client's
-        // half), so the pump ends and the row is removed.
         close_tx.send(()).await.expect("release the stream gate");
         drop(client);
         await_rows(
@@ -903,9 +780,6 @@ mod tests {
         service.abort();
     }
 
-    /// A refused SOCKS CONNECT answers the client honestly (general
-    /// failure) and never leaves a session row behind — no preallocated
-    /// junk, no orphan on refusal.
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
     async fn socks_refusal_leaves_no_session_row() {
         let link = testkit::boot_with_executor("edge@socksrefuse").await;
@@ -975,9 +849,6 @@ mod tests {
         service.abort();
     }
 
-    /// `forward local` correlation: the single supervised Connect row is
-    /// the REAL OpenAck sid while in flight, and disappears when the far
-    /// end goes away.
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
     async fn forward_local_rows_track_the_real_openack_sid_and_cleanup_removes_them() {
         let link = testkit::boot_with_executor("edge@fwdlocal").await;
@@ -1027,7 +898,6 @@ mod tests {
         )
         .await;
 
-        // Cleanup: both ends go away -> the pump ends -> the row is gone.
         close_tx.send(()).await.expect("release the stream gate");
         drop(client);
         await_rows(
@@ -1040,8 +910,6 @@ mod tests {
         service.abort();
     }
 
-    /// A refused `forward local` connect: the client observes EOF and no
-    /// Connect row is ever registered.
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
     async fn forward_local_refusal_leaves_no_session_row() {
         let link = testkit::boot_with_executor("edge@fwdlocalrefuse").await;

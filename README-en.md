@@ -43,18 +43,18 @@ Download the bare binary for your platform from [Releases](https://github.com/xy
 
 | Platform | File |
 |---|---|
-| Linux x86_64 | `xproxy.linux-amd64` |
-| Linux ARM64 | `xproxy.linux-arm64` |
-| Linux ARMv7 | `xproxy.linux-arm` |
-| Windows x86_64 | `xproxy.windows-amd64.exe` |
+| Linux x86_64 | `xproxy_linux_amd64` |
+| Linux ARM64 | `xproxy_linux_arm64` |
+| Linux ARMv7 | `xproxy_linux_arm` |
+| Windows x86_64 | `xproxy_windows_amd64.exe` |
 
 Linux amd64 installation:
 
 ```bash
-curl -LO https://github.com/xyuxu03/XProxy/releases/download/v3.2.0/xproxy.linux-amd64
-curl -LO https://github.com/xyuxu03/XProxy/releases/download/v3.2.0/SHA256SUMS
+curl -LO https://github.com/xyuxu03/XProxy/releases/latest/download/xproxy_linux_amd64
+curl -LO https://github.com/xyuxu03/XProxy/releases/latest/download/SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS
-sudo install -m 0755 xproxy.linux-amd64 /usr/local/bin/xproxy
+sudo install -m 0755 xproxy_linux_amd64 /usr/local/bin/xproxy
 xproxy version
 ```
 
@@ -218,7 +218,7 @@ Request and result example:
 {"v":1,"id":"a1","type":"result","cmd":"proxy socks","ok":true,"data":{"tunnel_id":"t1","listen":"127.0.0.1:11080","detail":"socks5 127.0.0.1:11080"}}
 ```
 
-See [XProxy for AI agents](docs/agent.md) for the full JSONL protocol, error codes, and exit codes.
+See [control protocol](docs/control.md) for the full JSONL protocol, error codes, and exit codes.
 
 ## Notes
 
@@ -232,7 +232,7 @@ See [XProxy for AI agents](docs/agent.md) for the full JSONL protocol, error cod
 
 | Document | Contents |
 |---|---|
-| [Automation and command reference](docs/agent.md) | CLI, control commands, JSONL, exit codes, Python examples |
+| [Automation and command reference](docs/control.md) | CLI, control commands, JSONL, exit codes, Python examples |
 | [Transport](docs/transport.md) | TCP / WS / WSS, proxies, decoy, keepalive, reconnect |
 | [WSS deployment](docs/deploy-wss.md) | nginx, Caddy, Cloudflare, certificates, long-lived connections |
 | [Protocol design](docs/design-v3.md) | v3 protocol, topology, encryption, and module contracts |

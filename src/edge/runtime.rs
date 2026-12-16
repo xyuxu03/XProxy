@@ -1,28 +1,3 @@
-//! Edge runtime: the executor side of every operator request.
-//!
-//! Responsibilities:
-//!
-//! * `Open{connect}` — dial the raw target and pump it into the data stream
-//!   (SOCKS + `forward local` data plane);
-//! * `Open{listen}` — bind the `forward remote` listener; every accepted
-//!   connection opens a `dial_back` toward the hub, which dials `lhost:lport`
-//!   and only pumps after its OpenAck (§4.4); re-binding the same port on
-//!   re-arm (hub tunnel recovery) replaces the previous listener;
-//! * `Open{exec}` — spawn the platform shell (`/bin/sh -c` on Unix,
-//!   `cmd.exe /C` on Windows, see [`crate::platform::process`]) and pipe
-//!   stdio through the
-//!   data stream; output is **framed** (typed DATA chunks + one terminal
-//!   STATUS frame with the real exit status, then FIN — see
-//!   [`crate::wire::execframe`], never a magic suffix); `exec` is killable
-//!   via `Close{stream_id}` and a kill tears down the child's whole
-//!   process tree (process group / Job Object);
-//! * `Open{file_push}` / `Open{file_pull}` — remote file receive/send with
-//!   the v2-style existence checks (`remote file already exists` /
-//!   `remote file not exists`);
-//! * uplink supervision: the connect loop retries with capped backoff and
-//!   re-triggers topology resync (handled by the driver) whenever the
-//!   parent link returns.
-
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -38,18 +13,14 @@ use crate::wire::ctrl::{Open, OpenAck, StreamKind};
 use crate::wire::driver::{NodeDriver, NodeOps, OpenCtx};
 use crate::wire::links::LinkClass;
 
-/// File transfer chunk size.
 const FILE_CHUNK: usize = 64 * 1024;
 
-/// Handle shared with the ops implementation (see `HubNodeOps` for the slot
-/// dance — the ops struct exists before the driver/notify wiring completes).
 #[derive(Clone)]
 pub struct EdgeHandle {
     pub driver: Arc<NodeDriver>,
     pub parent_down: Arc<Notify>,
 }
 
-/// Edge NodeOps: everything happens against the local machine.
 pub struct EdgeNodeOps {
     slot: Arc<OnceLock<EdgeHandle>>,
 }
@@ -147,8 +118,6 @@ impl NodeOps for EdgeNodeOps {
                     return ack_err(ctx.req, "bad listen parameters".into());
                 };
                 let table = ctx.table();
-                // Tunnel recovery re-arms: the same bind replaces the old
-                // listener rather than colliding with it.
                 if let Some(old) = table.list().await.into_iter().find(|v| {
                     v.kind == SessionKind::RemoteListen.as_str() && v.label.contains(&params.bind)
                 }) {
@@ -241,7 +210,6 @@ impl NodeOps for EdgeNodeOps {
                 let Ok(params) = serde_json::from_str::<FilePushParams>(&open.target) else {
                     return ack_err(ctx.req, "bad file_push parameters".into());
                 };
-                // v2 parity: refuse to clobber a file that already exists.
                 if tokio::fs::try_exists(&params.path).await.unwrap_or(false) {
                     return ack_err(ctx.req, "remote file already exists".into());
                 }
@@ -324,7 +292,6 @@ impl NodeOps for EdgeNodeOps {
     async fn on_link_down(&self, _peer: PeerId, class: LinkClass, _pruned: Vec<PeerId>) {
         if class == LinkClass::Parent {
             if let Some(handle) = self.handle() {
-                // Wake the uplink supervisor for reconnection + resync.
                 handle.parent_down.notify_one();
             }
         }
@@ -339,8 +306,6 @@ async fn dial_target(addr: &str) -> std::result::Result<tokio::net::TcpStream, S
     }
 }
 
-/// Accept loop for the `forward remote` listener: each accepted connection
-/// dials back through the hub (`Open{dial_back, lhost:lport}`).
 async fn remote_listen_loop(
     driver: Arc<NodeDriver>,
     table: crate::core::SessionTableHandle,
@@ -384,17 +349,10 @@ async fn remote_listen_conn(
     back: String,
     peer: std::net::SocketAddr,
 ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // The hub dials `lhost:lport` and opens the data stream; data flows only
-    // after the OpenAck (§4.4).
     let Some(root) = driver.root_peer() else {
         return Err("no root known; is the uplink up?".into());
     };
     let table = driver.table();
-    // Correlation: the supervised row is keyed by the wire id the hub
-    // actually OpenAcked (`ack.stream_id` of `open_target`); nothing is
-    // registered before the ack, so a refused open leaves no orphan row
-    // and activate/cancel/cancel_by_peer manage the real hub-side session
-    // (same contract as the hub's exec / file push flows).
     match driver.open_target(root, StreamKind::DialBack, &back).await {
         Ok((ack, Some(stream))) => {
             let sid = ack.stream_id;
@@ -407,9 +365,6 @@ async fn remote_listen_conn(
                 started: Instant::now(),
                 cancel,
             };
-            // Register + activate honestly: on failure close the
-            // just-opened hub-side session instead of leaking an
-            // unsupervised dial-back (and drop any partial row).
             if let Err(e) = table.insert(rec).await {
                 if let Err(close_err) = driver
                     .close_session_to(root, sid, "dial_back supervision failed")
@@ -448,21 +403,6 @@ async fn remote_listen_conn(
     }
 }
 
-/// Exec: pipe the data stream into the child's stdin and its stdout back.
-///
-/// The data direction follows the framed exec protocol
-/// ([`crate::wire::execframe`]): the child's output is streamed as typed
-/// DATA chunks, then exactly one terminal STATUS frame carries the child's
-/// real termination ([`ExecStatus`]), then this side FINs. A collector can
-/// thereby tell a completed command (even with a nonzero exit code) from a
-/// cut link, without any magic suffix in arbitrary child output.
-///
-/// Half-close semantics: when the command exits, its output is drained and
-/// the session's output half is shut down (FIN, after the STATUS frame) so
-/// the origin observes completion. Through a relay that shutdown propagates
-/// as EOF — a parked stdin copier (command never read stdin, origin never
-/// closed its write half) must not pin the session, so it runs on its own
-/// task and is aborted once the command exits and the FIN has been sent.
 async fn exec_pump(
     mut child: crate::platform::process::Child,
     stdin: Option<tokio::process::ChildStdin>,
@@ -485,9 +425,6 @@ async fn exec_pump(
     });
     tokio::select! {
         _ = guard.cancelled() => {
-            // Tree kill (process group / Job Object) with a bounded reap:
-            // the shell and everything it spawned must die, never just the
-            // shell.
             child
                 .kill_and_reap(
                     crate::platform::process::REAP_BOUND,
@@ -498,9 +435,6 @@ async fn exec_pump(
             table.cancel(sid, "exec cancelled").await.ok();
         }
         status = child.wait() => {
-            // Stream the command's output as DATA frames (bounded chunks),
-            // then the terminal STATUS frame with the real exit status,
-            // then FIN our output half.
             if let Some(mut so) = stdout {
                 let mut buf = vec![0u8; EXEC_CHUNK];
                 loop {
@@ -512,9 +446,6 @@ async fn exec_pump(
                                 .await
                                 .is_err()
                             {
-                                // Collector gone (cap exceeded, link death):
-                                // stop streaming — nothing still waits for a
-                                // STATUS frame on a closed stream.
                                 break;
                             }
                         }
@@ -522,8 +453,6 @@ async fn exec_pump(
                     }
                 }
             }
-            // The honest terminal status; Unknown only if the wait itself
-            // failed (no status was observable).
             let status = status
                 .map(|st| ExecStatus::from_exit_status(&st))
                 .unwrap_or(ExecStatus::Unknown);
@@ -535,19 +464,6 @@ async fn exec_pump(
     }
 }
 
-/// Receive a pushed file: stream -> file, until EOF or the expected size.
-/// Receive a pushed file over the established data session and answer with
-/// a **completion receipt** (byte-counted, never EOF-delimited).
-///
-/// Contract:
-/// * the initial `OpenAck` only means "sink ready" — data may flow;
-/// * after the sender half-closes, the sink validates the received byte
-///   count against the declared size (early EOF and over-runs are honest
-///   failures, the partial file is removed), finishes `flush` + `sync_all`
-///   with their errors surfaced, and writes the receipt frame on the same
-///   stream: `ok` / `received` / bounded error text;
-/// * the hub must not report success before reading an `ok` receipt whose
-///   `received` equals the declared size.
 async fn file_push_sink(
     path: &str,
     size: u64,
@@ -561,10 +477,6 @@ async fn file_push_sink(
         Err(e) => {
             tracing::warn!(%path, error = %e, "file_push create failed");
             table.cancel(sid, "create failed").await.ok();
-            // The create failed before any data flowed; no receipt is owed
-            // (the hub's open was already acked — kill the session so the
-            // hub does not wait: the frame below relies on the writer half
-            // still being alive for the failure receipt.
             let _ = send_failure_receipt(stream, format!("create failed: {e}")).await;
             return;
         }
@@ -575,7 +487,6 @@ async fn file_push_sink(
     let mut buf = vec![0u8; FILE_CHUNK];
     let mut g = guard;
 
-    // The outcome drives both the receipt and the row cleanup.
     let mut result: Result<(), String> = Ok(());
     loop {
         if remaining == 0 {
@@ -583,7 +494,6 @@ async fn file_push_sink(
         }
         tokio::select! {
             _ = g.cancelled() => {
-                // Explicit kill (Close / pruned link): no receipt is owed.
                 tracing::warn!(%path, "file_push cancelled");
                 table.cancel(sid, "file_push cancelled").await.ok();
                 let _ = tokio::fs::remove_file(path).await;
@@ -591,7 +501,6 @@ async fn file_push_sink(
             }
             read = r.read(&mut buf[..size.min(FILE_CHUNK as u64) as usize]) => match read {
                 Ok(0) => {
-                    // Premature EOF: EOF before the declared size arrived.
                     result = Err(format!(
                         "premature EOF at {} of {size} declared bytes",
                         size - remaining
@@ -623,8 +532,6 @@ async fn file_push_sink(
     let received = size - remaining;
     match result {
         Ok(()) => {
-            // Finish + fsync with errors surfaced: only a durable write
-            // counts as success.
             if let Err(e) = tokio::io::AsyncWriteExt::flush(&mut file).await {
                 tracing::warn!(%path, error = %e, "file_push flush failed");
                 let _ =
@@ -646,8 +553,6 @@ async fn file_push_sink(
                 .await
                 .is_err()
             {
-                // The hub vanished before reading the receipt; the row still
-                // ends normally on our side.
                 tracing::warn!(%path, "file_push receipt could not be delivered");
             }
             table.cancel(sid, "file_push complete").await.ok();
@@ -661,8 +566,6 @@ async fn file_push_sink(
     }
 }
 
-/// Write one receipt frame over the data stream's write half (byte-counted,
-/// the reader never needs EOF).
 async fn send_push_receipt(
     w: &mut tokio::io::WriteHalf<tokio_util::compat::Compat<yamux::Stream>>,
     ok: bool,
@@ -677,20 +580,16 @@ async fn send_push_receipt(
     tokio::io::AsyncWriteExt::flush(w)
         .await
         .map_err(|e| crate::core::Error::Transport(format!("receipt flush: {e}")))?;
-    // Half-close after the receipt: cheap, and lets relays wrap up.
     let _ = tokio::io::AsyncWriteExt::shutdown(w).await;
     Ok(())
 }
 
-/// Create-failure path: the writer half remains usable before any data
-/// flowed, so still answer honestly instead of leaving the hub waiting.
 async fn send_failure_receipt(stream: yamux::Stream, error: String) {
     let compat = stream.compat();
     let (_, mut w) = tokio::io::split(compat);
     let _ = send_push_receipt(&mut w, false, 0, error).await;
 }
 
-/// Send a pulled file: file -> stream, then FIN.
 async fn file_pull_source(
     path: &str,
     stream: yamux::Stream,
@@ -710,7 +609,6 @@ async fn file_pull_source(
     let (_, mut w) = tokio::io::split(compat);
     let copy = Box::pin(async move {
         let res = tokio::io::copy(&mut file, &mut w).await;
-        // FIN so the receiver sees EOF even on half-close.
         let _ = AsyncWriteExt::shutdown(&mut w).await;
         res
     });
@@ -740,8 +638,6 @@ mod push_tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    /// A raw "push origin" peer attached to a real edge driver whose
-    /// EdgeNodeOps file_push_sink is the code under test.
     async fn edge_with_sink() -> (PeerSession, tokio::sync::mpsc::Receiver<Incoming>) {
         let id = crate::core::PeerId::generate().unwrap();
         let (ops, slot) = EdgeNodeOps::new();
@@ -787,10 +683,6 @@ mod push_tests {
         (sender, inc_rx)
     }
 
-    /// The REAL sink must reject a short stream (premature EOF before the
-    /// declared size) with `ok=false`, the exact received count, and must
-    /// delete the partial file. The sender follows the production sequence:
-    /// write payload (short), half-close, read the byte-counted receipt.
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
     async fn sink_rejects_premature_eof_and_deletes_partial_file() {
         let (sender, mut inc_rx) = edge_with_sink().await;
@@ -817,11 +709,7 @@ mod push_tests {
             .await
             .expect("push open sent");
 
-        // Adopt the data stream the sink opens toward us: exactly the
-        // waiter the hub registers in production.
         let waiter = sender.expect_stream(sid).await;
-        // Wait for the OpenAck ("sink ready") on the control channel — any
-        // nack fails the test.
         let acked = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let inc = inc_rx.recv().await.expect("incoming alive");
@@ -842,7 +730,6 @@ mod push_tests {
             .await
             .expect("sink opened the data stream");
 
-        // Short write: 300 of 1024 declared bytes, then half-close.
         let sent: u64 = 300;
         use futures_util::io::AsyncWriteExt as _;
         data.write_all(&vec![0xA5u8; sent as usize])
@@ -850,7 +737,6 @@ mod push_tests {
             .expect("short payload write");
         data.close().await.expect("premature FIN");
 
-        // Read the byte-counted receipt back (never EOF-delimited).
         let receipt = read_receipt(&mut data).await.expect("receipt arrives");
         assert!(
             !receipt.ok,
@@ -864,10 +750,6 @@ mod push_tests {
             receipt.error.contains("EOF") || receipt.error.contains("declared"),
             "receipt explains the short write: {receipt:?}"
         );
-        // The sink sends the failure receipt before its async cleanup
-        // finishes, so receipt arrival is not a deletion barrier. Poll the
-        // actual filesystem with a hard bound instead of assuming the
-        // scheduler already ran remove_file (Windows exposes this race).
         let deletion_deadline = Instant::now() + Duration::from_secs(5);
         while remote_path.exists() {
             assert!(
@@ -878,8 +760,6 @@ mod push_tests {
         }
     }
 
-    /// Byte-counted receipt read over the sink's data stream (mirrors the
-    /// hub side, without importing it).
     async fn read_receipt(
         data: &mut yamux::Stream,
     ) -> Result<crate::wire::ctrl::PushReceipt, String> {
@@ -906,12 +786,6 @@ mod push_tests {
         .map_err(|_| "receipt deadline exceeded".to_string())?
     }
 
-    /// The PRODUCTION exec pump (real `EdgeNodeOps`, real `sh -c` child)
-    /// must speak the framed exec protocol on the data stream: the
-    /// command's output as typed DATA frames, exactly one terminal STATUS
-    /// frame carrying the child's real termination, then FIN. A command
-    /// that exits 42 stays a readable *completed* stream — no magic suffix
-    /// inside arbitrary child output.
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
     async fn exec_pump_frames_output_and_reports_the_real_status() {
         let (sender, mut inc_rx) = edge_with_sink().await;
@@ -935,10 +809,7 @@ mod push_tests {
             .await
             .expect("exec open sent");
 
-        // Adopt the data stream the edge opens toward us: exactly the
-        // waiter the hub registers in production.
         let waiter = sender.expect_stream(sid).await;
-        // The edge must ack (the real spawn succeeded) — a nack fails.
         let acked = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let inc = inc_rx.recv().await.expect("incoming alive");
@@ -959,7 +830,6 @@ mod push_tests {
             .await
             .expect("edge opened the exec data stream");
 
-        // Decode the protocol off the adopted stream end.
         use tokio_util::compat::FuturesAsyncReadCompatExt as _;
         let compat = data.compat();
         let (mut r, _w) = tokio::io::split(compat);
@@ -990,7 +860,6 @@ mod push_tests {
             "the REAL nonzero status terminates the stream"
         );
 
-        // Then the pump FINs its half: clean EOF, no trailing magic.
         use tokio::io::AsyncReadExt as _;
         let mut probe = [0u8; 1];
         let n = tokio::time::timeout(Duration::from_secs(5), r.read(&mut probe))
@@ -1003,10 +872,6 @@ mod push_tests {
         );
     }
 
-    /// A real edge driver with a raw "hub-peer" uplink, for exercising the
-    /// production dial-back flow (`remote_listen_conn`) against a
-    /// hand-driven far end. Returns the driver so the supervised table can
-    /// be inspected.
     async fn edge_with_dial_link() -> (
         Arc<NodeDriver>,
         PeerSession,
@@ -1055,7 +920,6 @@ mod push_tests {
         (drv, sender, inc_rx)
     }
 
-    /// Supervised dial_back rows currently in the edge's session table.
     async fn dial_rows(drv: &Arc<NodeDriver>) -> Vec<crate::core::SessionView> {
         drv.table()
             .list()
@@ -1065,10 +929,6 @@ mod push_tests {
             .collect()
     }
 
-    /// Dial-back correlation on the production path: nothing is registered
-    /// before the hub's OpenAck; the in-flight DialBack row is keyed by
-    /// the REAL OpenAck stream id (the req the hub side saw); ending the
-    /// dial removes the row.
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
     async fn dial_back_rows_track_the_real_openack_sid_and_cleanup_removes_them() {
         let (drv, sender, inc_rx) = edge_with_dial_link().await;
@@ -1087,8 +947,6 @@ mod push_tests {
                     let ControlMsg::Open(open) = inc.env.msg else {
                         continue;
                     };
-                    // Pre-ack observation point: the edge is parked inside
-                    // open_target waiting for this ack.
                     let _ = open_seen_tx.send(open.req).await;
                     let _ = permit.recv().await;
                     let held = sender
@@ -1147,7 +1005,6 @@ mod push_tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
-        // Cleanup: both ends go away -> the pump ends -> the row is gone.
         close_tx.send(()).await.expect("release the stream gate");
         drop(local_end);
         let deadline = std::time::Instant::now() + Duration::from_secs(4);
@@ -1164,8 +1021,6 @@ mod push_tests {
         hub_side.await.expect("hub-side task finished");
     }
 
-    /// A refused dial-back surfaces an error and never registers a
-    /// session row — no preallocated junk, no orphan on refusal.
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
     async fn dial_back_refusal_leaves_no_session_row() {
         let (drv, sender, inc_rx) = edge_with_dial_link().await;

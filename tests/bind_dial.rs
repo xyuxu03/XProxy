@@ -1,5 +1,3 @@
-//! Real bind/dial control-plane E2E: dynamic link listeners and SOCKS.
-
 mod common;
 
 use std::future::Future;

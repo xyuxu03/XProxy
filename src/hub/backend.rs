@@ -1,11 +1,3 @@
-//! `control::Backend` implementation over the live hub runtime.
-//!
-//! This is the typed seam agent C's `control::run(options, backend)`
-//! frontends (TTY / `-c/--script` / JSONL) use once they swap
-//! `PendingBackend` for [`HubBackend`]. Methods return the JSON payload
-//! placed in the JSONL `data` field; errors map to [`control::ControlError`]
-//! with the contractual exit codes.
-
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,7 +15,6 @@ use crate::hub::fileops::ExecOutcome;
 use crate::hub::runtime::{HubEvent, HubRuntime, TunnelDetail};
 use crate::wire::execframe::ExecStatus;
 
-/// Wrap the live hub runtime as the control-plane backend.
 pub struct HubBackend {
     runtime: Arc<HubRuntime>,
     events: Mutex<broadcast::Receiver<HubEvent>>,
@@ -52,12 +43,6 @@ fn cvt(e: Error) -> ControlError {
     ControlError::new(code, e.to_string())
 }
 
-/// JSON payload for one exec result: the agent-visible truth — the
-/// collected `output`, the real `exit_code` (null unless the child exited
-/// with a numeric code), the `signal` when it was killed by one, and a
-/// short `status` kind. A completed command with a nonzero exit code is a
-/// completed operation: the status arrives explicitly, never as a generic
-/// success with no status.
 fn exec_payload(outcome: &ExecOutcome) -> Value {
     let (exit_code, signal): (Option<i32>, Option<i32>) = match outcome.status {
         ExecStatus::Exit(code) => (Some(code), None),
@@ -69,16 +54,10 @@ fn exec_payload(outcome: &ExecOutcome) -> Value {
         "exit_code": exit_code,
         "signal": signal,
         "status": outcome.status.as_str(),
-        // The TTY frontend prints this pre-rendered line verbatim (its
-        // renderer honors a backend-provided "human" string); JSONL
-        // consumers read the structured fields above.
         "human": exec_human_line(outcome),
     })
 }
 
-/// Human rendering for the TTY frontends: the output, plus an explicit
-/// exit-status line whenever the status is anything but a clean exit 0
-/// (a nonzero status must never read as a bare success).
 fn exec_human_line(outcome: &ExecOutcome) -> String {
     let status_line = match outcome.status {
         ExecStatus::Exit(0) => return outcome.output.clone(),
@@ -86,7 +65,6 @@ fn exec_human_line(outcome: &ExecOutcome) -> String {
         ExecStatus::Signal(sig) => format!("killed by signal {sig}"),
         ExecStatus::Unknown => "exit status unknown".to_string(),
     };
-    // Single separating newline whether or not the output ended in one.
     let body = match outcome.output.strip_suffix('\n') {
         Some("") => return status_line,
         Some(body) => body,
@@ -487,12 +465,6 @@ mod tests {
         #[cfg(unix)]
         let snippet = "printf hub-exec-output";
         #[cfg(windows)]
-        // Prints without a trailing newline (the `set /p` prompt trick);
-        // the quoted prompt keeps the shell-appended `2>&1` out of the
-        // printed text. The explicit `& exit 0` defines the SUCCESS
-        // status of the probe command — `set /p` ends with errorlevel 1
-        // on the `<nul` EOF, which would otherwise fake a failed exec —
-        // it does not mask anything: output and exit code stay asserted.
         let snippet = "<nul set /p \"xp=hub-exec-output\" & exit 0";
         let output = tokio::time::timeout(Duration::from_secs(10), backend.exec(snippet))
             .await
@@ -506,23 +478,15 @@ mod tests {
         assert_eq!(output["status"], "exit");
         assert!(output.get("interactive").is_none());
         assert!(output.get("note").is_none());
-        // Human rendering of a clean run is the bare output (backwards
-        // compatible with the TTY line agents already parse).
         assert_eq!(output["human"], "hub-exec-output");
     }
 
-    /// A command that exits nonzero is a COMPLETED operation: the backend
-    /// must still succeed and expose the real `exit_code` explicitly, in
-    /// both the structured fields and the human line (no fake interactive
-    /// metadata, no generic success-that-hides-status).
     #[tokio::test]
     async fn exec_exposes_a_nonzero_exit_code_as_a_completed_operation() {
         let (_runtime, backend) = runtime_and_backend().await;
         #[cfg(unix)]
         let snippet = "printf hub-exec-nonzero; exit 42";
         #[cfg(windows)]
-        // `& exit 42` stays outside the prompt quotes: the last command's
-        // exit code is the session status.
         let snippet = "<nul set /p \"xp=hub-exec-nonzero\" & exit 42";
         let outcome = tokio::time::timeout(Duration::from_secs(10), backend.exec(snippet))
             .await
@@ -542,9 +506,6 @@ mod tests {
         );
     }
 
-    /// The payload renderer maps every termination kind honestly: signal
-    /// kills report the signal (no fabricated exit code), an unobserved
-    /// termination reports unknown instead of pretending success.
     #[test]
     fn exec_payload_maps_signal_and_unknown_honestly() {
         let sig = ExecOutcome {

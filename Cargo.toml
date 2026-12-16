@@ -1,10 +1,11 @@
 [package]
 name = "xproxy"
-version = "3.2.0"
+version = "3.2.1"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Tree-shaped multi-hop proxy for authorized penetration testing"
+authors = ["Xyuxu <xyuxu03@gmail.com>"]
+description = "Tree-shaped multi-hop proxy"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "io-std", "time", "sync", "macros", "signal", "process", "fs"] }

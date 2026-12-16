@@ -1,15 +1,3 @@
-//! WebSocket / WSS transport.
-//!
-//! Client dials, listener-side decoy HTTP backend and the message-boundary
-//! preserving [`WsIo`] adapter that turns a WebSocket into an
-//! `AsyncRead + AsyncWrite` link:
-//!
-//! * one `poll_write` / `write_all` emits exactly **one** binary message
-//!   (optionally padded);
-//! * reads never merge bytes from two different messages, so the wire layer
-//!   can treat "one message == one Noise message" (design §4.2) or run the
-//!   same u16 length codec as TCP over it — both parse correctly.
-
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -31,7 +19,6 @@ use crate::transport::config::{DecoyConfig, LinkConfig, PaddingConfig, Transport
 use crate::transport::decoy_proxy::DecoyTimeouts;
 use crate::transport::link::{random_u32, AsyncReadWrite, PrefixedIo};
 
-/// Where to reach a WS/WSS endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WsEndpoint {
     pub host: String,
@@ -39,7 +26,6 @@ pub(crate) struct WsEndpoint {
     pub path: String,
 }
 
-/// Pass-through handshake callback (server adds no headers).
 fn noop_callback(
     _req: &tokio_tungstenite::tungstenite::handshake::client::Request,
     resp: tokio_tungstenite::tungstenite::handshake::server::Response,
@@ -50,15 +36,12 @@ fn noop_callback(
     Ok(resp)
 }
 
-/// Parse a WS/WSS dial target: either a full `ws(s)://host[:port][/path]` URL
-/// or a bare `host:port`. The mode decides the scheme.
 pub(crate) fn parse_endpoint(addr: &str, mode: TransportMode) -> anyhow::Result<WsEndpoint> {
     let default_port = match mode {
         TransportMode::Ws => 80,
         _ => 443,
     };
 
-    // Strip an optional scheme (case-insensitive) *before* splitting the path.
     let lower = addr.to_ascii_lowercase();
     let rest = if lower.starts_with("wss://") {
         &addr[6..]
@@ -74,7 +57,6 @@ pub(crate) fn parse_endpoint(addr: &str, mode: TransportMode) -> anyhow::Result<
     };
 
     let (host, port) = if let Some(stripped) = hostpart.strip_prefix('[') {
-        // IPv6 literal
         let close = stripped
             .find(']')
             .with_context(|| format!("unterminated IPv6 literal in {addr}"))?;
@@ -106,7 +88,6 @@ fn ws_request_config(cfg: &LinkConfig) -> WebSocketConfig {
     wc
 }
 
-/// Build the client handshake request (exposed for tests).
 pub(crate) fn build_request(
     ep: &WsEndpoint,
     mode: TransportMode,
@@ -131,8 +112,6 @@ pub(crate) fn build_request(
     Ok(request)
 }
 
-/// Perform the client handshake over an already-connected (possibly TLS,
-/// possibly proxied) stream.
 pub(crate) async fn ws_connect(
     io: Box<dyn AsyncReadWrite>,
     ep: &WsEndpoint,
@@ -147,51 +126,31 @@ pub(crate) async fn ws_connect(
     Ok(WsIo::new(ws, cfg.padding, cfg.ws_max_message_size))
 }
 
-/// What became of one accepted connection on a WS/WSS listener.
 pub(crate) enum WsClassified {
-    /// A real WebSocket connection, ready for framing.
     WebSocket(WsIo),
-    /// A non-Upgrade request that must be reverse-proxied to the real decoy
-    /// backend. The accept loop hands it to
-    /// [`crate::transport::decoy_proxy::run_decoy_request`] on its own task,
-    /// under its own accept-concurrency permit, so a slow exchange never
-    /// blocks the next handshake.
     Spawn(Box<DecoyRequest>),
-    /// A non-Upgrade request: the static decoy response was served (or the
-    /// peer went away / sent garbage). The connection is finished.
     Handled,
 }
 
-/// One accepted non-Upgrade request handed to the decoy reverse proxy.
 pub(crate) struct DecoyRequest {
-    /// The accepted stream; body bytes already read with the head are in
-    /// `remainder` and must not be lost.
     pub(crate) io: Box<dyn AsyncReadWrite>,
     pub(crate) peer: SocketAddr,
-    /// Raw request head bytes, through the terminating CRLFCRLF.
     pub(crate) head: Bytes,
-    /// Already-buffered bytes following the request head (body prefix).
     pub(crate) remainder: Bytes,
     pub(crate) decoy: DecoyConfig,
-    /// Snapshot of the owning listener's transport config (dial timeouts).
     pub(crate) cfg: Arc<LinkConfig>,
     pub(crate) timeouts: DecoyTimeouts,
 }
 
-/// Inspect an accepted connection: serve the decoy HTTP backend for plain
-/// requests, upgrade real WebSocket requests.
 pub(crate) async fn accept_or_decoy(
     mut io: Box<dyn AsyncReadWrite>,
     peer: SocketAddr,
     cfg: &Arc<LinkConfig>,
 ) -> anyhow::Result<WsClassified> {
     let Some((head, remainder, parsed)) = read_request_head(io.as_mut()).await else {
-        // Garbage or early EOF: close silently, no response, no fingerprint.
         return Ok(WsClassified::Handled);
     };
     if is_ws_upgrade(&parsed) {
-        // Replay every byte read so far (head + body prefix) so the upgrade
-        // sees the stream exactly as the peer wrote it.
         let mut prefix = BytesMut::from(head.as_ref());
         prefix.extend_from_slice(&remainder);
         let prefixed = Box::new(PrefixedIo { prefix, io }) as Box<dyn AsyncReadWrite>;
@@ -227,14 +186,8 @@ pub(crate) async fn accept_or_decoy(
 
 type RawHead = (String, Vec<(String, String)>);
 
-/// Cap on an inbound HTTP request head before it is parsed.
 const REQUEST_HEAD_CAP: usize = 16 * 1024;
 
-/// Read a bounded HTTP request head; `None` when the peer sends garbage,
-/// exceeds the size cap or times out. Returns the head bytes, any body bytes
-/// already read with them, and the parsed head. The cap is re-checked once
-/// the terminator is found: the pre-read `buf.len()` guard alone would allow
-/// one extra read chunk past the limit.
 async fn read_request_head(io: &mut dyn AsyncReadWrite) -> Option<(Bytes, Bytes, RawHead)> {
     let mut buf = BytesMut::with_capacity(1024);
     let mut chunk = [0u8; 1024];
@@ -245,8 +198,6 @@ async fn read_request_head(io: &mut dyn AsyncReadWrite) -> Option<(Bytes, Bytes,
                 return None;
             }
             let head = buf.split_to(pos + 4).freeze();
-            // Bytes after the head terminator belong to the request body;
-            // they must survive for the decoy reverse proxy.
             let remainder = buf.split().freeze();
             let parsed = parse_head(&head)?;
             return Some((head, remainder, parsed));
@@ -286,7 +237,6 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-/// GET + `Upgrade: websocket` + `Connection: upgrade` + a session key.
 fn is_ws_upgrade(head: &RawHead) -> bool {
     let (request_line, headers) = head;
     let method = request_line.split(' ').next().unwrap_or_default();
@@ -341,27 +291,12 @@ async fn serve_decoy(mut io: Box<dyn AsyncReadWrite>, head: &RawHead, decoy: &De
     let _ = io.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// the adapter
-
-/// `AsyncRead + AsyncWrite` view over a WebSocket with message semantics.
-///
-/// Write-side exactly-once guarantee: each successful `poll_write` input
-/// produces exactly **one** binary message even across arbitrary
-/// `Pending`/`Ready` sequences. Once a (padded) frame has been queued via
-/// `start_send`, the length of the caller's buffer is recorded in
-/// `pending_write` and any subsequent `poll_write` (the retry mandated by the
-/// `AsyncWrite` contract) only drives `poll_flush` to completion and then
-/// reports the *recorded* length — the retried buffer is never queued twice.
 pub(crate) struct WsIo {
     ws: Pin<Box<tokio_tungstenite::WebSocketStream<Box<dyn AsyncReadWrite>>>>,
     read_buf: BytesMut,
     finished: bool,
     padding: PaddingConfig,
     max_message: usize,
-    /// Length of the caller's buffer whose padded frame is already queued in
-    /// the sink but whose flush has not completed. `Some(n)` means the next
-    /// `poll_write` must finish flushing that frame and return `Ok(n)`.
     pending_write: Option<usize>,
 }
 
@@ -381,11 +316,9 @@ impl WsIo {
         }
     }
 
-    /// Read exactly one message into `out` (padding already stripped).
     pub(crate) async fn recv_message(&mut self, out: &mut BytesMut) -> std::io::Result<usize> {
         loop {
             if !self.read_buf.is_empty() {
-                // Leftovers from a previously fetched message must drain first.
                 let chunk = self.read_buf.split();
                 let n = chunk.len();
                 out.put(chunk);
@@ -437,7 +370,7 @@ impl AsyncRead for WsIo {
                 return Poll::Ready(Ok(()));
             }
             if this.finished {
-                return Poll::Ready(Ok(())); // EOF
+                return Poll::Ready(Ok(()));
             }
             match this.ws.as_mut().poll_next(cx) {
                 Poll::Pending => return Poll::Pending,
@@ -475,9 +408,6 @@ impl AsyncWrite for WsIo {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        // Resume an in-flight write: its frame is already queued in the sink.
-        // Flush it to completion and report the *recorded* length; never
-        // queue the retried buffer again (that would duplicate the message).
         if this.pending_write.is_some() {
             std::task::ready!(this.ws.as_mut().poll_flush(cx)).map_err(ws_err_to_io)?;
             let n = this
@@ -498,8 +428,6 @@ impl AsyncWrite for WsIo {
             .as_mut()
             .start_send(Message::Binary(Bytes::from(frame)))
             .map_err(ws_err_to_io)?;
-        // Record ownership of the queued frame *before* any Pending return so
-        // a retry can only ever resume — never re-queue — this message.
         this.pending_write = Some(buf.len());
         match this.ws.as_mut().poll_flush(cx) {
             Poll::Ready(Ok(())) => {
@@ -534,10 +462,6 @@ fn ws_err_to_io(e: tokio_tungstenite::tungstenite::Error) -> std::io::Error {
     }
 }
 
-// ---------------------------------------------------------------------------
-// padding
-
-/// Append `n ∈ [min, max]` pseudo-random bytes whose last byte encodes `n`.
 fn pad(payload: &[u8], cfg: PaddingConfig) -> Vec<u8> {
     if !cfg.enabled {
         return payload.to_vec();
@@ -554,14 +478,13 @@ fn pad(payload: &[u8], cfg: PaddingConfig) -> Vec<u8> {
     out
 }
 
-/// Strip the padding suffix added by [`pad`].
 fn strip_padding(data: Bytes, cfg: PaddingConfig) -> Bytes {
     if !cfg.enabled || data.is_empty() {
         return data;
     }
     let n = data[data.len() - 1] as usize;
     if n == 0 || n > data.len() {
-        return data; // malformed or legacy peer; pass through untouched
+        return data;
     }
     data.slice(..data.len() - n)
 }

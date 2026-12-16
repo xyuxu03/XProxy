@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Verify that the binary shipped by the Docker release image is static.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")"
@@ -60,12 +59,6 @@ if ! grep -Eq 'not a dynamic executable|statically linked' <<<"$LDD_OUT"; then
 fi
 
 echo "==> path hygiene: no local source paths"
-# Release hygiene (see scripts/release-build.sh): binaries must not embed
-# machine-identifying paths. Remapped/generic paths (/xproxy-src,
-# /cargo-home, /rustc/...) are fine; any /home/<user> path is a leak, plus
-# any absolute prefixes passed via PATH_LEAK_PREFIXES (space-separated) —
-# e.g. the host workspace and cargo roots when checking a locally linked
-# artifact.
 leak_hit=0
 while IFS= read -r line; do
   [[ -n "$line" ]] || continue

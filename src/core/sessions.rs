@@ -1,15 +1,3 @@
-//! Supervised session table (design-v3 §7.4).
-//!
-//! Every business session (SOCKS user connection, forward data pump, remote
-//! listener, exec child, file transfer, relay pump) is registered here with
-//! a cancel token. The table is owned by a dedicated actor task with a
-//! bounded command channel — there is no package-level global state — and a
-//! watchdog sweeps entries whose pending deadline expired.
-//!
-//! The session id (`SessId`) is the same value used as `req_id` on the
-//! originating Open and as `stream_id` in OpenAck/Close messages, so
-//! `Close{stream_id}` maps 1:1 onto a table cancel.
-
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -18,8 +6,6 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::core::{Error, PeerId, Result};
 
-/// Correlation / streaming / close id: the `req_id` of the originating
-/// Open RPC (also used as `stream_id` in OpenAck and Close messages).
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, serde::Deserialize,
 )]
@@ -37,27 +23,17 @@ impl From<u64> for SessId {
     }
 }
 
-/// What a session is for; drives `show` and audit actions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionKind {
-    /// Edge: outbound TCP connection to a raw target (SOCKS / forward local).
     Connect,
-    /// Hub: accepted SOCKS5 client connection.
     Socks,
-    /// Hub: `forward local` listener port.
     LocalListen,
-    /// Edge: `forward remote` bound listener port.
     RemoteListen,
-    /// Hub: dialed `dial_back` target connection.
     DialBack,
-    /// Edge: spawned exec child process.
     Exec,
-    /// Edge: receiving end of a file push.
     FilePush,
-    /// Edge: sending end of a file pull.
     FilePull,
-    /// Edge: pump between two hops (multi-hop streams).
     Relay,
 }
 
@@ -83,20 +59,16 @@ impl std::fmt::Display for SessionKind {
     }
 }
 
-/// One supervised business session.
 #[derive(Clone, Debug)]
 pub struct SessionRecord {
     pub id: SessId,
     pub kind: SessionKind,
-    /// Human label for `show`: target address, command, path...
     pub label: String,
-    /// The peer this session is pinned to; pruned when that peer subtree dies.
     pub peer: Option<PeerId>,
     pub started: Instant,
     pub cancel: CancelToken,
 }
 
-/// Serializable view for the control plane.
 #[derive(Clone, Debug, Serialize)]
 pub struct SessionView {
     pub id: SessId,
@@ -106,8 +78,6 @@ pub struct SessionView {
     pub age_ms: u128,
 }
 
-/// Cancellation plumbing. The owner loop selects on the guard; the table (or
-/// `Close` messages, or link teardown) fires the token side.
 #[derive(Clone)]
 pub struct CancelToken(watch::Sender<bool>);
 
@@ -118,7 +88,6 @@ impl std::fmt::Debug for CancelToken {
 }
 
 impl CancelToken {
-    /// The watch sender, for stores that need to hold more than one handle.
     pub fn sender(&self) -> watch::Sender<bool> {
         self.0.clone()
     }
@@ -128,8 +97,6 @@ impl CancelToken {
     }
 
     pub fn cancel(&self, reason: &str) {
-        // send() fails only if every receiver was dropped (owner gone) —
-        // that is fine, the session already ended.
         let _ = self.0.send(true);
         if !reason.is_empty() {
             tracing::debug!(reason, "session cancel signal");
@@ -137,7 +104,6 @@ impl CancelToken {
     }
 }
 
-/// Watch side handed to the session owner task.
 pub struct CancelGuard(watch::Receiver<bool>);
 
 impl CancelGuard {
@@ -145,19 +111,15 @@ impl CancelGuard {
         *self.0.borrow()
     }
 
-    /// Resolves when the cancel token fires (or immediately if already
-    /// cancelled).
     pub async fn cancelled(&mut self) {
         while !self.is_cancelled() {
             if self.0.changed().await.is_err() {
-                // Sender dropped == token effectively fired.
                 return;
             }
         }
     }
 }
 
-/// Create a fresh cancel pair: `(table-held token, owner-held guard)`.
 pub fn cancel_pair() -> (CancelToken, CancelGuard) {
     let (tx, rx) = watch::channel(false);
     (CancelToken(tx), CancelGuard(rx))
@@ -193,17 +155,12 @@ enum TableCmd {
     },
 }
 
-/// Handle to the supervised table actor. Cheap to clone.
 #[derive(Clone)]
 pub struct SessionTableHandle {
     tx: mpsc::Sender<TableCmd>,
 }
 
 impl SessionTableHandle {
-    /// Spawn the supervised table (call from within a tokio runtime).
-    ///
-    /// `pending_timeout` bounds how long a freshly registered session may
-    /// stay without completing its Open flow before the watchdog reaps it.
     pub fn spawn(pending_timeout: Duration) -> Self {
         let (tx, rx) = mpsc::channel(256);
         let actor = SessionActor {
@@ -215,8 +172,6 @@ impl SessionTableHandle {
         SessionTableHandle { tx }
     }
 
-    /// Register a session. Fails (never silently overwrites) if the id is
-    /// already taken — allocation failures are `Result`s, not sentinels.
     pub async fn insert(&self, record: SessionRecord) -> Result<()> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -226,7 +181,6 @@ impl SessionTableHandle {
         rx.await.map_err(actor_gone)?
     }
 
-    /// Flip a session from Pending to Active (its Open completed).
     pub async fn activate(&self, id: SessId) -> Result<()> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -236,7 +190,6 @@ impl SessionTableHandle {
         rx.await.map_err(actor_gone)?
     }
 
-    /// Explicit close: fire the cancel token and drop the record.
     pub async fn cancel(&self, id: SessId, reason: impl Into<String>) -> Result<()> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -250,7 +203,6 @@ impl SessionTableHandle {
         rx.await.map_err(actor_gone)?
     }
 
-    /// Destroy every session pinned to a peer (link-down pruning).
     pub async fn cancel_by_peer(&self, peer: PeerId) -> Vec<SessId> {
         let (reply, rx) = oneshot::channel();
         if self
@@ -280,7 +232,6 @@ impl SessionTableHandle {
         rx.await.unwrap_or_default()
     }
 
-    /// Fire every token and stop the actor (process shutdown only).
     pub async fn shutdown(&self) {
         let (reply, rx) = oneshot::channel();
         if self.tx.send(TableCmd::Shutdown { reply }).await.is_ok() {
@@ -404,7 +355,6 @@ impl SessionActor {
         }
     }
 
-    /// Watchdog: reap pending sessions that never finished their Open.
     fn sweep_expired(&mut self) {
         let now = tokio::time::Instant::now();
         let expired: Vec<SessId> = self
@@ -470,23 +420,19 @@ mod tests {
             cancel,
         };
         table.insert(rec).await.unwrap();
-        // Duplicate id must be an error, not an overwrite.
         assert!(table.insert(record(dummy_id(1), None)).await.is_err());
 
-        // Owner task waiting on the cancel guard:
         let owner = tokio::spawn(async move {
             let mut guard = guard;
             guard.cancelled().await;
         });
 
         tokio::time::advance(Duration::from_secs(6)).await;
-        // Give the actor loop a chance to run the watchdog tick.
         tokio::time::timeout(Duration::from_secs(5), owner)
             .await
             .expect("watchdog reaped the stalled session")
             .expect("owner task finished cleanly");
 
-        // The reaper removed the record.
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(table.get(dummy_id(1)).await.is_none());
     }
@@ -510,7 +456,6 @@ mod tests {
 
         table.cancel(dummy_id(9), "explicit close").await.unwrap();
         assert!(table.list().await.is_empty());
-        // Canceling an unknown id fails instead of faking success.
         assert!(table.cancel(dummy_id(9), "re-close").await.is_err());
     }
 }

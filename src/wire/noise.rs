@@ -1,22 +1,3 @@
-//! Noise handshake + encrypted transport framing.
-//!
-//! * Pattern: `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s` (design-v3 §4.1).
-//! * The PSK is HKDF-SHA256 derived from `--passwd`; the prologue is the
-//!   `chain_id`, binding the handshake to the protocol/link.
-//! * Both static keys are **generated fresh per connection** (the client
-//!   static explicitly so); authentication comes from psk3 plus the
-//!   encrypted `Hello` exchange that follows.
-//! * TCP framing: `length_delimited(u16)` around every Noise message
-//!   (design-v3 §4.2). WebSocket links pass one binary message per Noise
-//!   message instead — see [`Framing::Messages`].
-//!
-//! After `into_transport_mode`, both sides exchange their encrypted `Hello`
-//! (CBOR, inside the Noise channel); only after both sides confirmed the
-//! version does yamux start on top of the resulting [`NoiseStream`].
-//!
-//! Framing is hand-rolled over tokio IO primitives (no codec crate) so the
-//! stream is `Unpin`, which yamux's `Connection<T>` requires.
-
 use bytes::{Buf, BytesMut};
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -24,27 +5,18 @@ use sha2::Sha256;
 use crate::core::{Error, Result};
 use crate::wire::ctrl::Hello;
 
-/// The frozen pattern string.
 pub const PATTERN: &str = "Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s";
 
-/// Default chain_id / prologue. Both link ends must agree byte-for-byte.
 pub const DEFAULT_CHAIN_ID: &str = "xproxy/v3";
 
-/// Snow PSK slot for `psk3` modifiers (matches snow's own XXpsk3 tests).
 const PSK_SLOT: u8 = 3;
 
-/// `length_delimited(u16)` caps frames at 65535 bytes; AEAD adds 16.
 const MAX_NOISE_MSG: usize = 65535;
 const MAX_PLAINTEXT: usize = MAX_NOISE_MSG - 16;
 
-/// How Noise messages are delimited on the raw link. The transport layer
-/// picks the variant per link type; plain TCP uses `Prefix`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Framing {
-    /// TCP: 2-byte big-endian length prefix before every Noise message.
     Prefix,
-    /// WebSocket: one binary message = one Noise message (no extra prefix).
-    /// The link's read side must deliver whole messages per `poll_read`.
     Messages,
 }
 
@@ -58,22 +30,14 @@ impl Framing {
     }
 }
 
-/// Handshake + framing configuration.
 #[derive(Clone)]
 pub struct NoiseConfig {
-    /// HKDF-derived 32-byte PSK.
     pub psk: [u8; 32],
-    /// Noise prologue (chain_id).
     pub chain_id: Vec<u8>,
-    /// Link framing mode.
     pub framing: Framing,
 }
 
 impl std::fmt::Debug for NoiseConfig {
-    /// Credential safety: `psk` is derived from the operator's `--passwd`
-    /// and must never reach logs, panics or `tracing` output. Debug shows
-    /// only the nonsecret metadata (chain id, framing) and reports the
-    /// PSK as redacted — no secret byte, in any representation.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NoiseConfig")
             .field("psk", &"[redacted: 32-byte secret]")
@@ -84,7 +48,6 @@ impl std::fmt::Debug for NoiseConfig {
 }
 
 impl NoiseConfig {
-    /// Derive the PSK from the shared password via HKDF-SHA256.
     pub fn from_passwd(passwd: &str, chain_id: &str, framing: Framing) -> Self {
         let hk = Hkdf::<Sha256>::new(Some(b"xproxy/v3/psk"), passwd.as_bytes());
         let mut psk = [0u8; 32];
@@ -98,8 +61,6 @@ impl NoiseConfig {
     }
 }
 
-/// Which side of the XX exchange this node drives. The node that opened the
-/// transport connection (dialer) is the Noise initiator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Initiator,
@@ -110,13 +71,6 @@ fn io_noise_err<E: std::fmt::Display>(e: E) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, format!("noise: {e}"))
 }
 
-/// Drive the staged framed ciphertext into the underlying writer.
-///
-/// `Ready(Ok(()))` — the frame is fully sent and the buffer cleared;
-/// `Pending` — the frame stays staged at its current offset (resume from
-/// there on the next poll); `Ready(Err(..))` — the underlying link rejected
-/// the write. The buffer/offset bookkeeping lives here so every caller
-/// (write/flush/close) resumes at the same offset.
 fn drain_pending<T>(
     io: &mut T,
     cx: &mut std::task::Context<'_>,
@@ -154,11 +108,6 @@ where
     }
 }
 
-/// Discard the staged frame and latch the write half shut: after an
-/// underlying write error the Noise nonce behind the frame is already
-/// consumed, so the frame must never be re-sent and no new one staged —
-/// later write-side polls fail predictably with the same error instead of
-/// risking duplicate or reordered ciphertext.
 fn latch_write_error<T>(stream: &mut NoiseStream<T>, e: &std::io::Error) {
     tracing::warn!(error = %e, "noise write half failed; rejecting further use");
     stream.wbuf.clear();
@@ -169,32 +118,19 @@ fn latch_write_error<T>(stream: &mut NoiseStream<T>, e: &std::io::Error) {
     }
 }
 
-/// The encrypted, message-oriented channel wrapping the raw link. Implements
-/// futures-io: this is what yamux runs over. `Unpin` whenever `T: Unpin`.
 pub struct NoiseStream<T> {
     noise: snow::TransportState,
     io: T,
     framing: Framing,
-    /// 2-byte length header state (Prefix mode).
     rhdr: [u8; 2],
     rhdr_have: usize,
-    /// In-flight noise message being accumulated (Prefix mode).
     rbuf: Vec<u8>,
     rhave: usize,
-    /// Decrypted bytes waiting for the reader.
     plain: BytesMut,
-    /// Scratch for decrypted frames.
     msg_scratch: Vec<u8>,
-    /// Outgoing frame buffer + write position.
     wbuf: Vec<u8>,
     wpos: usize,
-    /// How many caller bytes the buffered frame stands for.
     wpending_claim: Option<usize>,
-    /// Latched fatal write-side error, as (kind, message): once the
-    /// underlying writer rejects a frame whose Noise nonce was already
-    /// consumed, the write half must never be re-used — a retry could
-    /// duplicate or reorder ciphertext after an error nobody can walk
-    /// back. Every later write-side poll fails predictably with this.
     wfatal: Option<(std::io::ErrorKind, String)>,
     scratch: Vec<u8>,
 }
@@ -213,7 +149,6 @@ where
         self.noise.is_initiator()
     }
 
-    /// Handshake + encrypted Hello; returns the ready stream and peer hello.
     pub async fn handshake(
         io: T,
         cfg: &NoiseConfig,
@@ -227,8 +162,6 @@ where
                 .parse()
                 .map_err(|e| Error::Auth(format!("unsupported pattern {PATTERN}: {e:?}")))?,
         );
-        // Ephemeral static on both ends: the client static is explicitly
-        // per-connection; the responder static only completes XX.
         let kp = builder
             .generate_keypair()
             .map_err(|e| Error::Auth(format!("keypair generation: {e}")))?;
@@ -290,7 +223,6 @@ where
             scratch: vec![0u8; MAX_NOISE_MSG],
         };
 
-        // --- Encrypted Hello confirmation (design-v3 §4.1) ---
         envelope.clear();
         ciborium::into_writer(local, &mut envelope)
             .map_err(|e| Error::protocol(format!("hello encode: {e}")))?;
@@ -300,9 +232,6 @@ where
             .map_err(|e| Error::Auth(format!("hello write: {e}")))?;
         send_raw_frame(&mut stream.io, cfg.framing, &stream.scratch[..n]).await?;
 
-        // Handshake-phase transport errors are still handshake failures for
-        // this link: the peer hung up mid-crypto (e.g. it caught the PSK
-        // mismatch first), which design §5 classifies as exit 3.
         let enc = recv_raw_frame(&mut stream.io, cfg.framing)
             .await
             .map_err(|e| Error::Auth(format!("handshake interrupted: {e}")))?;
@@ -368,7 +297,6 @@ where
             Ok(buf)
         }
         Framing::Messages => {
-            // Trust the transport to deliver one whole message per read.
             let mut buf = vec![0u8; MAX_NOISE_MSG];
             let n = io
                 .read(&mut buf)
@@ -395,15 +323,13 @@ where
             if !this.plain.is_empty() {
                 let n = buf.len().min(this.plain.len());
                 buf[..n].copy_from_slice(&this.plain[..n]);
-                this.plain.advance(n); // bytes::Buf on BytesMut
+                this.plain.advance(n);
                 return Poll::Ready(Ok(n));
             }
 
             let msg: Vec<u8> = match this.poll_next_noise_msg(cx)? {
                 Poll::Ready(Some(msg)) => msg,
                 Poll::Ready(None) => {
-                    // Clean EOF only after all buffered plaintext is served
-                    // (handled above), so a real 0 here is end-of-stream.
                     return Poll::Ready(Ok(0));
                 }
                 Poll::Pending => return Poll::Pending,
@@ -417,7 +343,6 @@ where
     }
 }
 
-/// Slice-based poll read over tokio IO (local convenience).
 fn poll_read_slice<T>(
     io: &mut T,
     cx: &mut std::task::Context<'_>,
@@ -438,7 +363,6 @@ impl<T> NoiseStream<T>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    /// Accumulate exactly one whole noise message from the raw io.
     fn poll_next_noise_msg(
         &mut self,
         cx: &mut std::task::Context<'_>,
@@ -449,7 +373,6 @@ where
         match self.framing {
             Framing::Prefix => {
                 if self.rhdr_have == 0 && self.rbuf.is_empty() {
-                    // Need a fresh header.
                     while self.rhdr_have < 2 {
                         match poll_read_slice(&mut self.io, cx, &mut self.rhdr[self.rhdr_have..]) {
                             Poll::Ready(Ok(0)) => return Poll::Ready(Ok(None)),
@@ -461,7 +384,7 @@ where
                     let len = u16::from_be_bytes(self.rhdr) as usize;
                     self.rbuf = vec![0u8; len];
                     self.rhave = 0;
-                    self.rhdr_have = 0; // consumed by this message
+                    self.rhdr_have = 0;
                 }
                 while self.rhave < self.rbuf.len() {
                     match poll_read_slice(&mut self.io, cx, &mut self.rbuf[self.rhave..]) {
@@ -480,7 +403,6 @@ where
                 Poll::Ready(Ok(Some(msg)))
             }
             Framing::Messages => {
-                // Transport contract: one poll_read return = one full message.
                 if self.rbuf.is_empty() {
                     self.rbuf = vec![0u8; MAX_NOISE_MSG];
                 }
@@ -508,19 +430,10 @@ where
         use std::task::Poll;
         let this = &mut *self;
 
-        // 0. A latched fatal error: the write half must never be re-used
-        //    after a failure that already consumed a nonce.
         if let Some((kind, msg)) = &this.wfatal {
             return Poll::Ready(Err(std::io::Error::new(*kind, msg.clone())));
         }
 
-        // 1. An outstanding claim resolves EXACTLY ONCE, before a single
-        //    new plaintext byte is consumed. Its encrypted frame is either
-        //    still staged (drain it first — the drain may have been pushed
-        //    along by poll_flush or poll_close) or it was already fully
-        //    drained by poll_flush; resolving the claim without
-        //    re-encrypting is precisely what keeps a retry after a flush
-        //    from transmitting the same plaintext twice.
         if this.wpending_claim.is_some() {
             if !this.wbuf.is_empty() {
                 match drain_pending(&mut this.io, cx, &mut this.wbuf, &mut this.wpos) {
@@ -538,17 +451,12 @@ where
                 .expect("claim presence checked above");
             return Poll::Ready(Ok(claimed));
         }
-        // Invariant: a staged frame always stands for exactly one claim.
         debug_assert!(this.wbuf.is_empty());
 
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
 
-        // 2. Clean half: encrypt exactly one message (the Noise nonce is
-        //    consumed HERE), stage its framed ciphertext, and record the
-        //    claim BEFORE the first send attempt — exactly one resolution
-        //    exists no matter how its drain interleaves write/flush/close.
         let n = buf.len().min(MAX_PLAINTEXT);
         let enc_len = this
             .noise
@@ -563,18 +471,13 @@ where
         this.wpos = 0;
         this.wpending_claim = Some(n);
 
-        // 3. Send as much as the underlying link takes this poll.
         match drain_pending(&mut this.io, cx, &mut this.wbuf, &mut this.wpos) {
             Poll::Ready(Ok(())) => {
                 this.wpending_claim = None;
                 Poll::Ready(Ok(n))
             }
-            // Partial/Pending: the frame stays staged with its claim; the
-            // next poll_write (or a poll_flush) resumes the exact offset.
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(e)) => {
-                // The nonce is spent and the frame must never be re-sent
-                // after its write failed once: discard and fail closed.
                 latch_write_error(this, &e);
                 Poll::Ready(Err(e))
             }
@@ -590,12 +493,6 @@ where
         if let Some((kind, msg)) = &this.wfatal {
             return Poll::Ready(Err(std::io::Error::new(*kind, msg.clone())));
         }
-        // A staged frame must reach the wire before "flushed" can mean
-        // anything: drive its drain to completion first. The CALLER'S
-        // COMPLETION CLAIM is deliberately left in place — the poll_write
-        // that returned Pending for those bytes resolves it exactly once
-        // on its next poll, whether this flush drained the frame or a
-        // previous poll did.
         if !this.wbuf.is_empty() {
             match drain_pending(&mut this.io, cx, &mut this.wbuf, &mut this.wpos) {
                 Poll::Ready(Ok(())) => {}
@@ -615,14 +512,9 @@ where
     ) -> std::task::Poll<std::io::Result<()>> {
         use std::task::Poll;
         let this = &mut *self;
-        // Fatal: closing a poisoned write half is a predictable failure
-        // (the caller drops the stream, taking the link down with it).
         if let Some((kind, msg)) = &this.wfatal {
             return Poll::Ready(Err(std::io::Error::new(*kind, msg.clone())));
         }
-        // Drain any staged frame first; the claim stays untouched (its
-        // bytes are going out here, and any subsequent poll_write would
-        // still resolve it exactly once).
         match drain_pending(&mut this.io, cx, &mut this.wbuf, &mut this.wpos) {
             Poll::Ready(Ok(())) => {}
             Poll::Ready(Err(e)) => {
@@ -735,7 +627,6 @@ mod tests {
         let s_a = ra.unwrap().0;
         let s_b = rb.unwrap().0;
 
-        // futures-io both halves → one tokio wrapper per side.
         let mut ca = s_a.compat();
         let mut cb = s_b.compat();
 
@@ -769,16 +660,12 @@ mod tests {
         assert_ne!(a.psk, [0u8; 32]);
     }
 
-    /// Credential safety: `Debug` output must never carry the password or
-    /// the derived PSK bytes in any representation, while the nonsecret
-    /// framing/chain metadata stays visible.
     #[test]
     fn debug_output_never_leaks_password_or_psk() {
         const PASSWORD: &str = "sup3r-secret-p4ssw0rd-9f1a";
         let cfg = NoiseConfig::from_passwd(PASSWORD, DEFAULT_CHAIN_ID, Framing::Prefix);
         let out = format!("{cfg:?}");
 
-        // Fixed, secret-free shape: metadata visible, PSK explicitly redacted.
         assert_eq!(
             out,
             "NoiseConfig { psk: \"[redacted: 32-byte secret]\", chain_id: \"xproxy/v3\", framing: Prefix }",
@@ -790,9 +677,7 @@ mod tests {
             "nonsecret metadata stays visible: {out}"
         );
 
-        // The password never appears...
         assert!(!out.contains(PASSWORD), "password leaked: {out}");
-        // ...and neither do the derived PSK bytes, hexed or decimal.
         let hex: String = cfg.psk.iter().map(|b| format!("{b:02x}")).collect();
         assert!(!out.contains(&hex), "derived PSK (hex) leaked: {out}");
         let dec: String = cfg
@@ -803,8 +688,6 @@ mod tests {
             .join(", ");
         assert!(!out.contains(&dec), "derived PSK (decimal) leaked: {out}");
 
-        // Strongest form: the output is byte-identical for completely
-        // different secrets — nothing about the credential reaches Debug.
         let other = NoiseConfig::from_passwd(
             "a-totally-different-password",
             DEFAULT_CHAIN_ID,
@@ -825,16 +708,6 @@ mod tests {
         assert_eq!(Framing::from_addr("127.0.0.1:19999"), Framing::Prefix);
     }
 
-    // --- buffered-write state machine (raw poll drives) ----------------------
-    //
-    // The scripted link steers the underlying writer deterministically: an
-    // accept budget per call, a Pending/accept cadence, an optional
-    // injected write error, and a full wire transcript. The stream under
-    // test embeds a real post-handshake transport state, and the peer's
-    // state decrypts the transcript — a byte lost, duplicated or resumed
-    // at a wrong offset fails the AEAD tag, so "decrypts in order" IS the
-    // exactly-once proof.
-
     #[derive(Default)]
     struct Script {
         accept_per_call: usize,
@@ -848,8 +721,6 @@ mod tests {
     struct ScriptIo(std::sync::Arc<std::sync::Mutex<Script>>);
 
     impl ScriptIo {
-        /// `accept_per_call` bytes on every `accept_every`-th call (1 =
-        /// every call); the other calls return Pending.
         fn new(accept_per_call: usize, accept_every: usize) -> Self {
             ScriptIo(std::sync::Arc::new(std::sync::Mutex::new(Script {
                 accept_per_call,
@@ -876,7 +747,6 @@ mod tests {
             }
             let accepting = script.accept_every == 1 || script.calls % script.accept_every == 1;
             if !accepting || script.accept_per_call == 0 {
-                // Progress is driven by the caller's re-polls.
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
@@ -905,15 +775,10 @@ mod tests {
             _cx: &mut std::task::Context<'_>,
             _buf: &mut tokio::io::ReadBuf<'_>,
         ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Ready(Ok(())) // EOF; the read side is unused here
+            std::task::Poll::Ready(Ok(()))
         }
     }
 
-    /// Handshake a real pair, then re-house the INITIATOR's post-handshake
-    /// transport state on the scripted link and keep the RESPONDER's state
-    /// as the decryption oracle. Whatever the scripted stream puts on its
-    /// wire must decrypt, under the peer state, to exactly the plaintexts
-    /// written, in order, each exactly once.
     async fn scripted_writer(
         accept_per_call: usize,
         accept_every: usize,
@@ -935,7 +800,6 @@ mod tests {
         );
         let (initiator, _) = ra.expect("initiator handshake");
         let (responder, _) = rb.expect("responder handshake");
-        // Child-module privilege: move the live states out of the streams.
         let NoiseStream {
             noise: init_state, ..
         } = initiator;
@@ -985,9 +849,6 @@ mod tests {
         futures_util::io::AsyncWrite::poll_close(std::pin::Pin::new(s), &mut cx)
     }
 
-    /// Decrypt the scripted wire (length-prefixed frames) with the peer
-    /// state: any lost, duplicated or misaligned ciphertext fails the
-    /// AEAD tag, so success here is the exactly-once proof.
     fn decrypt_transcript(state: &mut snow::TransportState, wire: &[u8]) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         let mut at = 0usize;
@@ -1007,18 +868,11 @@ mod tests {
         out
     }
 
-    /// flush drains a partially sent frame (claim preserved!), the
-    /// caller's write retry resolves from that claim WITHOUT re-encrypting
-    /// — each message reaches the wire exactly once — and repeated flush
-    /// is harmless.
     #[tokio::test]
     async fn flush_then_retry_emits_each_message_exactly_once() {
-        // Accept 3 bytes on every other underlying call: every poll makes
-        // real progress and every poll boundary is a real Pending.
         let (mut stream, mut oracle, script) = scripted_writer(3, 2).await;
 
-        // 1. First write: partial progress then Pending, claim staged.
-        let frame_a_len = 2 + 5 + 16; // prefix + "msg-a" + AEAD tag
+        let frame_a_len = 2 + 5 + 16;
         match pwrite(&mut stream, b"msg-a") {
             std::task::Poll::Pending => {
                 assert_eq!(
@@ -1030,8 +884,6 @@ mod tests {
             other => panic!("the scripted link must park the first write, got {other:?}"),
         }
 
-        // 2. Flush drives the frame out across Pending rounds until clean;
-        // it must NOT resolve or drop the writer's completion claim.
         for _ in 0..30 {
             match pflush(&mut stream) {
                 std::task::Poll::Ready(Ok(())) => break,
@@ -1042,9 +894,6 @@ mod tests {
         let full = script.lock().unwrap().wire.len();
         assert_eq!(full, frame_a_len, "flush drained the whole framed message");
 
-        // 3. The caller's retry (write_all semantics re-submit the same
-        // bytes): resolved from the claim alone — the wire did NOT grow,
-        // so the message is transmitted exactly once.
         match pwrite(&mut stream, b"msg-a") {
             std::task::Poll::Ready(Ok(5)) => {}
             other => panic!("the flush-drained claim must resolve exactly once, got {other:?}"),
@@ -1055,7 +904,6 @@ mod tests {
             "resolving the claim must not encrypt or send anything"
         );
 
-        // 4. A second message completes the same way through retries.
         for _ in 0..30 {
             match pwrite(&mut stream, b"msg-b") {
                 std::task::Poll::Pending => continue,
@@ -1066,7 +914,6 @@ mod tests {
         let after_b = script.lock().unwrap().wire.len();
         assert_eq!(after_b, 2 * frame_a_len, "exactly one frame per message");
 
-        // 5. Repeated flush is harmless: nothing new on the wire.
         for _ in 0..3 {
             assert!(matches!(
                 pflush(&mut stream),
@@ -1075,8 +922,6 @@ mod tests {
         }
         assert_eq!(script.lock().unwrap().wire.len(), after_b);
 
-        // 6. Exactly-once proof: the transcript decrypts, in order, to the
-        // two messages with no duplicates.
         let said = decrypt_transcript(&mut oracle, &script.lock().unwrap().wire);
         assert_eq!(
             said,
@@ -1085,13 +930,9 @@ mod tests {
         );
     }
 
-    /// Partial writes resume at the exact offset: a longer payload goes
-    /// out across many Pending rounds; the wire grows byte-exactly and
-    /// the final transcript decrypts to the pristine payload (any wrong
-    /// resume offset fails the AEAD tag).
     #[tokio::test]
     async fn partial_writes_resume_at_the_exact_offset() {
-        let payload: Vec<u8> = (0u8..=39).collect(); // 40 bytes, one message
+        let payload: Vec<u8> = (0u8..=39).collect();
         let (mut stream, mut oracle, script) = scripted_writer(4, 2).await;
 
         let mut rounds = 0usize;
@@ -1116,7 +957,6 @@ mod tests {
             assert!(rounds < 100, "resume never completed");
         };
 
-        // Byte-exact single frame: prefix + ciphertext (40 + 16 tag).
         assert_eq!(wire_len, 2 + 40 + 16, "one framed message, resumed intact");
         let said = decrypt_transcript(&mut oracle, &script.lock().unwrap().wire);
         assert_eq!(
@@ -1125,8 +965,6 @@ mod tests {
             "the resumed frame is the pristine payload"
         );
 
-        // A clean close still drains + shuts the link down (EOF/shutdown
-        // semantics unchanged by the state machine).
         assert!(matches!(
             pclose(&mut stream),
             std::task::Poll::Ready(Ok(()))
@@ -1134,15 +972,8 @@ mod tests {
         assert_eq!(script.lock().unwrap().shutdowns, 1);
     }
 
-    /// An underlying write error — right away, or mid-frame after partial
-    /// accepts — poisons the write half predictably: retries, flushes and
-    /// closes all fail with the same error and the wire never grows
-    /// again, so a consumed nonce can never cause duplicate transmission
-    /// or unsafe re-use.
     #[tokio::test]
     async fn write_error_never_duplicates_and_rejects_reuse() {
-        // (a) Error on the very first underlying attempt: nothing on the
-        // wire, every later operation fails with the latched error.
         let (mut stream, _oracle, script) = scripted_writer(8, 1).await;
         script.lock().unwrap().fail_on = Some(1);
         match pwrite(&mut stream, b"never-sent") {
@@ -1180,11 +1011,8 @@ mod tests {
             "no retry may put ciphertext on the wire after the failure"
         );
 
-        // (b) Error MID-FRAME after partial accepts: the accepted prefix
-        // stays, but nothing else is ever sent — no retransmission of the
-        // consumed-nonce frame, no new frames.
         let (mut stream2, _oracle2, script2) = scripted_writer(3, 1).await;
-        script2.lock().unwrap().fail_on = Some(2); // call 1 accepts 3, call 2 errs
+        script2.lock().unwrap().fail_on = Some(2);
         match pwrite(&mut stream2, b"boom") {
             std::task::Poll::Ready(Err(e)) => {
                 assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset)
@@ -1196,7 +1024,6 @@ mod tests {
             3,
             "only the accepted prefix"
         );
-        // Retries/flushes all latched; the 3-byte prefix must never grow.
         assert!(matches!(
             pwrite(&mut stream2, b"boom"),
             std::task::Poll::Ready(Err(_))

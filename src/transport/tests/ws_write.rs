@@ -1,7 +1,3 @@
-//! Regression tests for the WS write state machine: one `poll_write` input
-//! must produce exactly one binary message across arbitrary Pending/Ready
-//! sequences, and `write_timeout` must never turn into a duplicate send.
-
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -16,9 +12,6 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::transport::config::PaddingConfig;
 use crate::transport::ws::WsIo;
 
-/// Wraps one duplex half. `poll_write` always accepts (the frame enters the
-/// duplex buffer), but `poll_flush` stays `Pending` while the gate is closed,
-/// forcing `WsIo::poll_write` into its flush-pending path deterministically.
 struct GatedIo {
     io: tokio::io::DuplexStream,
     gate: Arc<AtomicBool>,
@@ -45,7 +38,7 @@ impl AsyncWrite for GatedIo {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         if !self.gate.load(Ordering::SeqCst) {
-            return Poll::Pending; // deterministic, test-controlled backpressure
+            return Poll::Pending;
         }
         std::pin::pin!(&mut self.io).poll_flush(cx)
     }
@@ -55,14 +48,12 @@ impl AsyncWrite for GatedIo {
     }
 }
 
-/// Server half: accept the WebSocket and collect every binary message until
-/// a 200 ms idle window, EOF or error — then report what it saw.
 async fn collect_server(half: tokio::io::DuplexStream) -> anyhow::Result<Vec<Vec<u8>>> {
     let mut ws = tokio_tungstenite::accept_async(half).await?;
     let mut seen = Vec::new();
     loop {
         match tokio::time::timeout(Duration::from_millis(200), ws.next()).await {
-            Err(_) => break, // idle window: nothing else arrived
+            Err(_) => break,
             Ok(None) => break,
             Ok(Some(Err(_))) => break,
             Ok(Some(Ok(Message::Binary(data)))) => seen.push(data.to_vec()),
@@ -72,7 +63,6 @@ async fn collect_server(half: tokio::io::DuplexStream) -> anyhow::Result<Vec<Vec
     Ok(seen)
 }
 
-/// Build a real (handshaken) `WsIo` over the gated duplex.
 async fn gated_wsio(
     client_half: tokio::io::DuplexStream,
     gate: Arc<AtomicBool>,
@@ -86,7 +76,6 @@ async fn gated_wsio(
     Ok(WsIo::new(ws, PaddingConfig::default(), usize::MAX))
 }
 
-/// Drive `poll_write` manually until it completes, with a bounded poll budget.
 fn poll_write_once(
     wsio: Pin<&mut WsIo>,
     cx: &mut Context<'_>,
@@ -95,8 +84,6 @@ fn poll_write_once(
     wsio.poll_write(cx, buf)
 }
 
-/// The core regression: `poll_flush` returning `Pending` after `start_send`
-/// must not make a retry queue (and later emit) a duplicate message.
 #[tokio::test]
 async fn flush_pending_then_retry_emits_exactly_once() -> anyhow::Result<()> {
     let gate = Arc::new(AtomicBool::new(true));
@@ -106,24 +93,19 @@ async fn flush_pending_then_retry_emits_exactly_once() -> anyhow::Result<()> {
     let mut owned = gated_wsio(client_half, gate.clone()).await?;
     let mut wsio = Pin::new(&mut owned);
 
-    // Block flushes from now on; the handshake already completed.
     gate.store(false, Ordering::SeqCst);
 
     let mut cx = Context::from_waker(Waker::noop());
 
-    // 1) First write goes Pending: the frame is queued, flush is gated.
     let first = poll_write_once(wsio.as_mut(), &mut cx, b"payload-one");
     assert!(
         matches!(first, Poll::Pending),
         "expected Pending under gated flush, got {first:?}"
     );
 
-    // 2) The contract-mandated retry (same buffer) must stay Pending and must
-    //    NOT queue a second copy of the message.
     let retry = poll_write_once(wsio.as_mut(), &mut cx, b"payload-one");
     assert!(matches!(retry, Poll::Pending), "got {retry:?}");
 
-    // 3) Even a differently-shaped retry is still the same in-flight write.
     let other = poll_write_once(
         wsio.as_mut(),
         &mut cx,
@@ -131,8 +113,6 @@ async fn flush_pending_then_retry_emits_exactly_once() -> anyhow::Result<()> {
     );
     assert!(matches!(other, Poll::Pending), "got {other:?}");
 
-    // 4) Release the gate: the in-flight write completes and must report the
-    //    FIRST buffer's length.
     gate.store(true, Ordering::SeqCst);
     let mut completed = None;
     for _ in 0..1000 {
@@ -148,7 +128,6 @@ async fn flush_pending_then_retry_emits_exactly_once() -> anyhow::Result<()> {
         "completion must report the originally queued buffer"
     );
 
-    // 5) State must be fully reset: a fresh write flows normally.
     let mut second = None;
     for _ in 0..1000 {
         if let Poll::Ready(res) = poll_write_once(wsio.as_mut(), &mut cx, b"second") {
@@ -159,8 +138,6 @@ async fn flush_pending_then_retry_emits_exactly_once() -> anyhow::Result<()> {
     }
     assert_eq!(second, Some(b"second".len()));
 
-    // Close cleanly so the server stops on the close frame, then verify the
-    // peer saw each payload exactly once, in order.
     tokio::io::AsyncWriteExt::shutdown(&mut owned).await?;
     let seen = server.await??;
     assert_eq!(
@@ -171,8 +148,6 @@ async fn flush_pending_then_retry_emits_exactly_once() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Audit: `Link`'s write timeout firing mid-flush kills the link and can
-/// never cause the queued frame (or a retried buffer) to be emitted twice.
 #[tokio::test]
 async fn write_timeout_does_not_duplicate() -> anyhow::Result<()> {
     let gate = Arc::new(AtomicBool::new(true));
@@ -193,7 +168,6 @@ async fn write_timeout_does_not_duplicate() -> anyhow::Result<()> {
     assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     assert!(!link.is_alive(), "timed-out link must be marked dead");
 
-    // Post-timeout writes are rejected outright (no re-drive, no duplicate).
     let again = tokio::io::AsyncWriteExt::write_all(&mut link, b"payload-one").await;
     assert_eq!(again.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
 

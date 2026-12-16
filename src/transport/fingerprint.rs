@@ -1,9 +1,5 @@
-//! Certificate fingerprint helpers: SHA-256 via `ring` (the selected rustls
-//! provider — no additional crypto library), hex formatting and parsing.
-
 use ring::digest;
 
-/// SHA-256 digest of `data`.
 pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     let d = digest::digest(&digest::SHA256, data);
     let mut out = [0u8; 32];
@@ -11,7 +7,6 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Lowercase hex encoding.
 pub(crate) fn to_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -22,8 +17,6 @@ pub(crate) fn to_hex(bytes: &[u8]) -> String {
     s
 }
 
-/// Decode a hex SHA-256 fingerprint, tolerating `:`/space separators and any
-/// case. Returns `None` for anything that is not exactly 64 hex digits.
 pub fn parse_fingerprint(input: &str) -> Option<[u8; 32]> {
     let cleaned: String = input
         .chars()
@@ -59,7 +52,7 @@ mod tests {
 
     #[test]
     fn fingerprint_parsing() {
-        let hex = "AB:CD:EF"; // wrong length
+        let hex = "AB:CD:EF";
         assert!(parse_fingerprint(hex).is_none());
         let hex = to_hex(&sha256(b"x"));
         assert_eq!(parse_fingerprint(&hex).unwrap(), sha256(b"x"));

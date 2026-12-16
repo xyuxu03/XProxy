@@ -1,11 +1,3 @@
-//! WSS end-to-end tests over the real binaries using the shared test
-//! certificate fixtures (rustls `ring` transport, no native TLS).
-//!
-//! Covers: single-hop WSS with real CA verification, two-hop WSS with
-//! skip-verify (full deep-node assertions), and negative trust-material cases
-//! that must fail promptly without leaving a node online. Also checks the
-//! generic HTTPS decoy behind the WSS listener.
-
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -23,12 +15,8 @@ use common::{
     stop_all,
 };
 
-/// Tests inside one binary run concurrently; serialize the port-claim +
-/// child-spawn + listener-ready phase so `free_ports` choices never collide.
 static SETUP_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Copy the embedded-style test fixtures into a fresh temp dir so each test
-/// runs against its own file set.
 fn copy_fixtures(dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/transport/testdata");
@@ -130,9 +118,6 @@ async fn read_result(
     }
 }
 
-/// Single hop over WSS with real CA verification: SOCKS/curl returns the
-/// exact body, the HTTPS decoy answers probes without fingerprints, and the
-/// tunnel keeps working afterwards.
 #[tokio::test]
 async fn wss_single_hop_ca_verification_socks_curl() {
     let ports = free_ports(2);
@@ -191,7 +176,7 @@ async fn wss_single_hop_ca_verification_socks_curl() {
     let hub_stdout = hub.stdout.take().expect("hub stdout");
     let mut reader = BufReader::new(hub_stdout);
 
-    let _gate = SETUP_GATE.lock().await; // serialize all wss tests (ports + children)
+    let _gate = SETUP_GATE.lock().await;
 
     let mut edge = Command::new(env!("CARGO_BIN_EXE_xproxy"))
         .args([
@@ -245,12 +230,9 @@ async fn wss_single_hop_ca_verification_socks_curl() {
     assert_eq!(body, expected_body, "{log_text}");
 }
 
-/// The generic HTTPS decoy behind a WSS listener: a plain HTTPS GET gets an
-/// ordinary page and no product fingerprint, and the listener keeps serving
-/// real WSS clients afterwards.
 #[tokio::test]
 async fn wss_decoy_https_on_listener() {
-    let _gate = SETUP_GATE.lock().await; // serialize all wss tests
+    let _gate = SETUP_GATE.lock().await;
     let ports = free_ports(1);
     let listen = format!("127.0.0.1:{}", ports[0]);
     let passwd = "wss-decoy-test-password";
@@ -279,8 +261,6 @@ async fn wss_decoy_https_on_listener() {
         .arg(&cert)
         .args(["--tls-key"])
         .arg(&key)
-        // A wait keeps the batch running (no edge will join; the timeout far
-        // outlives the probe) so the listener stays up for the probe.
         .args(["--json", "--wait", "1", "--wait-timeout", "30s"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -311,12 +291,9 @@ async fn wss_decoy_https_on_listener() {
     );
 }
 
-/// A WSS listener with a real `--decoy-backend`: plain HTTPS requests are
-/// reverse-proxied through TLS while a SOCKS tunnel runs over WSS at the same
-/// time, and no product fingerprint appears anywhere.
 #[tokio::test]
 async fn wss_decoy_backend_proxies_https_alongside_socks() {
-    let _gate = SETUP_GATE.lock().await; // serialize all wss tests
+    let _gate = SETUP_GATE.lock().await;
     let ports = free_ports(4);
     let listen_port = ports[0];
     let socks_port = ports[1];
@@ -429,7 +406,6 @@ async fn wss_decoy_backend_proxies_https_alongside_socks() {
     let decoy_url = format!("https://{listen}/live-check?q=wss");
     let socks_args = ["--socks5-hostname", &socks_addr, &socks_url];
     let decoy_args = ["--insecure", &decoy_url as &str];
-    // SOCKS through the WSS tunnel and HTTPS decoy proxying run concurrently.
     let (socks_result, decoy_result) = tokio::join!(
         timeout(Duration::from_secs(20), run_curl(&socks_args)),
         timeout(Duration::from_secs(20), run_curl_probe(&decoy_args))
@@ -470,8 +446,6 @@ async fn wss_decoy_backend_proxies_https_alongside_socks() {
     );
 }
 
-/// Two hops over WSS with skip-verify on both dials: full deep-node topology
-/// assertions and an exact SOCKS/curl body through the deep edge.
 #[tokio::test]
 async fn wss_two_hop_skip_verify_socks_curl() {
     let passwd = "wss-two-hop-test-password";
@@ -500,7 +474,7 @@ async fn wss_two_hop_skip_verify_socks_curl() {
     let edge1_stderr = std::fs::File::create(&edge1_log).expect("create edge1 log");
     let edge2_stderr = std::fs::File::create(&edge2_log).expect("create edge2 log");
 
-    let _gate = SETUP_GATE.lock().await; // serialize all wss tests
+    let _gate = SETUP_GATE.lock().await;
 
     let mut edge1 = Command::new(env!("CARGO_BIN_EXE_xproxy"))
         .args([
@@ -704,12 +678,9 @@ fn deep_number_ok(setup: &Result<u64, String>) -> bool {
     setup.is_ok()
 }
 
-/// Negative trust material: a WSS listener without certificates is a usage
-/// error; a wrong CA and a wrong fingerprint each fail promptly and leave no
-/// node online.
 #[tokio::test]
 async fn wss_wrong_trust_fails_promptly_without_node() {
-    let _gate = SETUP_GATE.lock().await; // serialize all wss tests
+    let _gate = SETUP_GATE.lock().await;
     let ports = free_ports(2);
     let listen_port = ports[0];
     let listen = format!("127.0.0.1:{listen_port}");
@@ -721,9 +692,8 @@ async fn wss_wrong_trust_fails_promptly_without_node() {
     ));
     let _ = std::fs::remove_dir_all(&base);
     let (_ca, cert, key) = copy_fixtures(&base).expect("copy fixtures");
-    let wrong_ca = base.join("client-cert.pem"); // a leaf, not our CA
+    let wrong_ca = base.join("client-cert.pem");
 
-    // 1) Missing certificate on a WSS listener: honest usage error, exit 2.
     let output = Command::new(env!("CARGO_BIN_EXE_xproxy"))
         .args([
             "hub",
@@ -746,7 +716,6 @@ async fn wss_wrong_trust_fails_promptly_without_node() {
         "usage error must name the missing certificate: {stderr}"
     );
 
-    // 2) Wrong CA: the edge's TLS dial fails and the hub never sees a node.
     let hub_log = base.join("neg-hub.err");
     let edge_log = base.join("neg-edge.err");
     let hub_stderr = std::fs::File::create(&hub_log).expect("create hub log");
@@ -796,7 +765,6 @@ async fn wss_wrong_trust_fails_promptly_without_node() {
         .spawn()
         .expect("spawn edge with wrong CA");
 
-    // The TLS failure must surface promptly on the edge.
     tokio::time::sleep(Duration::from_secs(4)).await;
     let edge_text = std::fs::read_to_string(&edge_log).unwrap_or_default();
     let lower = edge_text.to_ascii_lowercase();
@@ -805,7 +773,6 @@ async fn wss_wrong_trust_fails_promptly_without_node() {
         "expected a TLS trust failure on the edge, got: {edge_text}"
     );
 
-    // No node may be online: wait 1 must time out on the hub.
     let hello = timeout(Duration::from_secs(10), read_json_line(&mut reader))
         .await
         .map_err(|_| "hello timed out".to_string())
@@ -829,7 +796,6 @@ async fn wss_wrong_trust_fails_promptly_without_node() {
     );
     assert_eq!(wait1["error"]["code"], "timeout", "{wait1}");
 
-    // 3) Wrong fingerprint: rejected by the pin verifier, again no edge.
     let edge_stderr = std::fs::OpenOptions::new()
         .append(true)
         .open(&edge_log)

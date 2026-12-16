@@ -1,10 +1,3 @@
-//! Upstream proxy support for outbound dials: HTTP CONNECT and SOCKS5.
-//!
-//! Parsed from `http(s)://user:pass@host:port` / `socks5(h)://...` URLs
-//! without pulling in a URL crate. The negotiated tunnel is returned as the
-//! transport's boxed IO so WS/WSS can layer TLS and the WebSocket handshake
-//! on top transparently.
-
 use std::time::Duration;
 
 use anyhow::{bail, Context};
@@ -22,7 +15,6 @@ enum ProxyKind {
 
 struct ProxyUrl {
     kind: ProxyKind,
-    /// TLS toward the proxy itself (`https://` proxies).
     tls_to_proxy: bool,
     user: Option<String>,
     password: Option<String>,
@@ -32,7 +24,6 @@ struct ProxyUrl {
 
 impl std::fmt::Debug for ProxyUrl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Credentials are rendered as presence flags only.
         f.debug_struct("ProxyUrl")
             .field("kind", &self.kind)
             .field("tls_to_proxy", &self.tls_to_proxy)
@@ -52,13 +43,9 @@ fn parse_proxy_url(url: &str) -> anyhow::Result<ProxyUrl> {
         "http" => (false, ProxyKind::HttpConnect),
         "https" => (true, ProxyKind::HttpConnect),
         "socks5" | "socks5h" | "socks" => (false, ProxyKind::Socks5),
-        // Never echo the scheme: malformed input can put credentials before
-        // the `://` separator.
         _ => bail!("unsupported proxy scheme (use http/https/socks5)"),
     };
 
-    // A proxy URL has no path, query or fragment: everything after the
-    // authority must be rejected instead of leaking into DNS at runtime.
     if let Some(index) = rest.find(['/', '?', '#']) {
         bail!(
             "proxy URL must not contain a path, query or fragment: {}",
@@ -67,7 +54,6 @@ fn parse_proxy_url(url: &str) -> anyhow::Result<ProxyUrl> {
     }
     let authority = rest;
 
-    // Strip userinfo from the authority only.
     let (userinfo, hostport) = match authority.rsplit_once('@') {
         Some((user, hp)) => (Some(user), hp),
         None => (None, authority),
@@ -80,7 +66,6 @@ fn parse_proxy_url(url: &str) -> anyhow::Result<ProxyUrl> {
         None => (None, None),
     };
 
-    // Split host(:port), tolerating bracketed IPv6.
     let (host, port) = if let Some(stripped) = hostport.strip_prefix('[') {
         let close = stripped.find(']').with_context(|| {
             format!(
@@ -109,7 +94,6 @@ fn parse_proxy_url(url: &str) -> anyhow::Result<ProxyUrl> {
         };
         (host.to_string(), port)
     } else {
-        // Bare IPv6 literals are not accepted; the bracket form is required.
         if hostport.matches(':').count() > 1 {
             bail!(
                 "IPv6 literals in proxy URLs must be bracketed: {}",
@@ -150,13 +134,10 @@ fn parse_proxy_url(url: &str) -> anyhow::Result<ProxyUrl> {
     })
 }
 
-/// Validate a proxy URL without exposing the parsed representation.
 pub(crate) fn validate_proxy_url(url: &str) -> anyhow::Result<()> {
     parse_proxy_url(url).map(|_| ())
 }
 
-/// Dial `host:port` through the configured proxy. Returns a bidirectional
-/// stream to the *target* (the tunnel handshake is fully consumed).
 pub(crate) async fn dial_via_proxy(
     proxy: &ProxyConfig,
     host: &str,
@@ -165,7 +146,6 @@ pub(crate) async fn dial_via_proxy(
 ) -> anyhow::Result<Box<dyn AsyncReadWrite>> {
     let parsed = parse_proxy_url(&proxy.url).context("parse proxy URL")?;
 
-    // Dial the proxy itself without recursing through the proxy layer.
     let mut direct_cfg = cfg.clone();
     direct_cfg.proxy = None;
     let stream = tcp::dial_direct(&parsed.host, parsed.port, &direct_cfg)
@@ -177,10 +157,6 @@ pub(crate) async fn dial_via_proxy(
             )
         })?;
 
-    // Everything AFTER TCP (TLS-to-proxy, HTTP CONNECT / SOCKS5 negotiation,
-    // early-data replay) runs under ONE coherent `connect_timeout` budget that
-    // is never reset between layers; TCP establishment itself stays under the
-    // per-candidate dial timeout in `dial_direct`.
     let negotiation = async {
         let mut io: Box<dyn AsyncReadWrite> = match parsed.tls_to_proxy {
             true => {
@@ -200,9 +176,6 @@ pub(crate) async fn dial_via_proxy(
 
         match parsed.kind {
             ProxyKind::HttpConnect => {
-                // Early target bytes may be coalesced into the CONNECT
-                // response read; replay them through a bounded buffered
-                // wrapper so a server that speaks first is not truncated.
                 let leftover = http_connect(&mut io, &parsed, host, port, cfg).await?;
                 if !leftover.is_empty() {
                     io = Box::new(crate::transport::link::PrefixedIo {
@@ -223,29 +196,17 @@ pub(crate) async fn dial_via_proxy(
         .ok_or_else(|| anyhow::anyhow!("proxy negotiation timed out (budget {budget:?})"))
 }
 
-/// Cap on the CONNECT response header (bytes up to and including the final
-/// `\r\n\r\n`), enforced by delimiter position.
 const MAX_CONNECT_HEAD: usize = 16 * 1024;
 
-/// Outcome of scanning buffered proxy-response bytes for the header end.
 enum HeadScan {
-    /// Delimiter found; header (incl. terminator) ends at this offset.
     Complete(usize),
-    /// Over-cap: the delimiter position exceeds the cap, or no delimiter
-    /// exists within it.
     TooLarge,
-    /// No delimiter yet and still under the cap.
     Incomplete,
 }
 
-/// Pure scan so the size rules are unit-testable.
 fn scan_connect_head(buf: &[u8]) -> HeadScan {
     if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
         let header_end = pos + 4;
-        // The cap is on the header itself (delimiter position), never on the
-        // total buffered bytes: early target data after the terminator must
-        // not inflate the header budget, and a delimiter beyond the cap is
-        // rejected even though one was found.
         if header_end > MAX_CONNECT_HEAD {
             return HeadScan::TooLarge;
         }
@@ -280,9 +241,6 @@ async fn http_connect(
         .await
         .context("write proxy CONNECT")?;
 
-    // Read the response head while *keeping* whatever follows the header
-    // terminator: a single TCP read may already contain early data from the
-    // target behind the tunnel.
     let mut buf = bytes::BytesMut::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     let head_end = loop {
@@ -317,7 +275,6 @@ async fn http_connect(
     if code != 200 {
         bail!("proxy CONNECT refused: {status}");
     }
-    // Everything after the header terminator belongs to the tunnel.
     let leftover = buf.split_off(head_end);
     Ok(leftover)
 }
@@ -328,7 +285,6 @@ async fn socks5_connect(
     host: &str,
     port: u16,
 ) -> anyhow::Result<()> {
-    // Greeting: offer no-auth always, username/password when credentials set.
     let auth_requested = proxy.user.is_some();
     let methods: &[u8] = if auth_requested {
         &[0x00, 0x02]
@@ -366,8 +322,6 @@ async fn socks5_connect(
         other => bail!("socks5 proxy refused method {:#x}", other),
     }
 
-    // CONNECT request: prefer literal IPv4/IPv6, otherwise let the proxy
-    // resolve the domain (socks5h semantics).
     let mut req = vec![0x05u8, 0x01, 0x00];
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         match ip {
@@ -423,7 +377,6 @@ async fn socks_read_exact(
     Ok(buf)
 }
 
-/// Standard base64 with padding (no external crate).
 fn base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -455,15 +408,12 @@ mod tests {
 
     #[test]
     fn scan_connect_head_enforces_cap_by_delimiter_position() {
-        // Normal small head with no early data.
         let ok = b"HTTP/1.1 200 Connection established\r\n\r\n";
         assert!(matches!(
             scan_connect_head(ok),
             HeadScan::Complete(n) if n == ok.len()
         ));
 
-        // Delimiter within cap plus early target data behind it: complete,
-        // and the cap is judged on the header, not the buffered total.
         let mut with_data = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
         with_data.extend(std::iter::repeat_n(b'z', 64 * 1024));
         let HeadScan::Complete(end) = scan_connect_head(&with_data) else {
@@ -471,18 +421,14 @@ mod tests {
         };
         assert_eq!(end, b"HTTP/1.1 200 OK\r\n\r\n".len());
 
-        // Delimiter found but beyond the cap: rejected by POSITION, not by
-        // "delimiter exists".
         let mut over = b"HTTP/1.1 200 OK\r\n".to_vec();
         over.extend(std::iter::repeat_n(b'x', MAX_CONNECT_HEAD));
         over.extend_from_slice(b"\r\n\r\n");
         assert!(matches!(scan_connect_head(&over), HeadScan::TooLarge));
 
-        // No delimiter within the cap: rejected as well.
         let no_delim = vec![b'a'; MAX_CONNECT_HEAD];
         assert!(matches!(scan_connect_head(&no_delim), HeadScan::TooLarge));
 
-        // Under the cap, delimiter not yet arrived: keep reading.
         assert!(matches!(
             scan_connect_head(b"HTTP/1.1 200"),
             HeadScan::Incomplete
@@ -495,19 +441,15 @@ mod tests {
             redact_url("socks5://alice:s3cret@1.2.3.4:1080"),
             "socks5://[redacted]@1.2.3.4:1080"
         );
-        // Userinfo without a password.
         assert_eq!(
             redact_url("http://alice@proxy.local:8080"),
             "http://[redacted]@proxy.local:8080"
         );
-        // No userinfo at all: unchanged.
         assert_eq!(
             redact_url("http://proxy.local:8080"),
             "http://proxy.local:8080"
         );
-        // `@` in the path or query is not userinfo.
         assert_eq!(redact_url("http://h:8080/a@b?c@d"), "http://h:8080/a@b?c@d");
-        // Userinfo followed by a path: only the authority is redacted.
         assert_eq!(
             redact_url("http://u:p@h:1/x@y"),
             "http://[redacted]@h:1/x@y"
@@ -568,7 +510,6 @@ mod tests {
             assert!(parse_proxy_url(url).is_err(), "accepted {url:?}");
         }
 
-        // Malformed authorities must not put credentials into the error.
         for url in [
             "http://alice:s3cret@[::1]junk",
             "http://alice:s3cret@[not-ipv6]:80",

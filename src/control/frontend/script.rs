@@ -1,5 +1,3 @@
-//! Batch (`-c`/`--script`) frontend.
-
 use std::io::Write;
 
 use crate::control::backend::Backend;
@@ -9,7 +7,6 @@ use crate::control::jsonl::{self, EventLine};
 use super::listen_address;
 use super::render::{render_error, render_outcome};
 
-/// Execute a batch and return its exit code (no blocking for `--stay`).
 pub async fn run_script<B: Backend, W: Write, L: Write>(
     exec: &Executor<B>,
     options: &ControlOptions,

@@ -1,5 +1,3 @@
-//! Real single-hop SOCKS5 end-to-end test over the xproxy binaries.
-
 mod common;
 
 use std::process::Stdio;

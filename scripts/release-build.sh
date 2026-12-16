@@ -1,37 +1,10 @@
 #!/usr/bin/env bash
-# Reproducible release build for XProxy (release hygiene, design §8).
-#
-# Builds the release binary with rustc `--remap-path-prefix` mappings so the
-# produced artifacts never embed local absolute paths:
-#
-#   <repo root>      ->  /xproxy-src
-#   <cargo home>     ->  /cargo-home
-#
-# Both roots are computed dynamically (this script may run from a developer
-# checkout, a CI checkout or a container build); no user name, home directory
-# or CI-specific path is ever hardcoded. `/rustc/...` paths from the
-# precompiled std still appear and are expected — they identify no machine.
-# This adds no stripping/obfuscation beyond what profile.release already
-# does; it only relabels path strings at compile time.
-#
-# Usage:
-#   scripts/release-build.sh [target]        # default: x86_64-unknown-linux-musl
-#
-# Uses `cargo zigbuild` when installed (the release workflow's cross path)
-# and falls back to plain `cargo build` otherwise (self-contained musl
-# targets link statically with the host cc). After building, the artifact
-# is checked: a leak of the workspace or cargo-home path (or any /home/<user>
-# path) fails the build.
 set -euo pipefail
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 TARGET="${1:-x86_64-unknown-linux-musl}"
-# Isolated target dirs keep concurrent builds (or containers) from
-# contending on the shared target/.package-cache lock.
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 
-# Resolve CARGO_HOME exactly the way cargo does (its own default is
-# $HOME/.cargo), and keep the mapping stable under symlinks.
 if [[ -n "${CARGO_HOME:-}" ]]; then
     CARGO_HOME_RESOLVED="$(cd -- "${CARGO_HOME}" && pwd -P)"
 else
@@ -43,9 +16,6 @@ REMAP_FLAGS=(
     "--remap-path-prefix=${CARGO_HOME_RESOLVED}=/cargo-home"
 )
 
-# Resolve the cargo binary without hardcoding any environment: PATH first
-# (CI), then the conventional bin inside the dynamic CARGO_HOME (local
-# setups where ~/.cargo/bin is not on PATH).
 if command -v cargo >/dev/null 2>&1; then
     CARGO_BIN="cargo"
 elif [[ -x "${CARGO_HOME_RESOLVED}/bin/cargo" ]]; then
@@ -62,8 +32,6 @@ if ! command -v rustc >/dev/null 2>&1; then
     exit 1
 fi
 
-# Read the expected version from Cargo's own metadata instead of executing a
-# cross-compiled artifact (which cannot run on the build host).
 CARGO_METADATA="$("${CARGO_BIN}" metadata --no-deps --format-version 1)"
 EXPECTED_VERSION="$(
     printf '%s\n' "${CARGO_METADATA}" \
@@ -89,8 +57,6 @@ HOST_OS="${HOST_OS%%-*}"
 TARGET_OS="${TARGET#*-*-}"
 TARGET_OS="${TARGET_OS%%-*}"
 
-# Append to (not overwrite) anything the caller requested, so extra flags
-# from CI or the environment keep working.
 export RUSTFLAGS="${RUSTFLAGS:-} ${REMAP_FLAGS[*]}"
 
 echo "==> release build: target=${TARGET}"
@@ -100,8 +66,6 @@ echo "    cargo-home remap: ${CARGO_HOME_RESOLVED} -> /cargo-home"
 if command -v cargo-zigbuild >/dev/null 2>&1; then
     "${CARGO_BIN}" zigbuild --release --target "${TARGET}"
 else
-    # The musl targets are self-contained: no external musl toolchain is
-    # needed, cc only drives the final static link.
     "${CARGO_BIN}" build --release --target "${TARGET}"
 fi
 
@@ -111,11 +75,6 @@ if [[ ! -x "${BIN}" ]]; then
     exit 1
 fi
 
-# ---------------------------------------------------------------------------
-# Path hygiene gate: nothing machine-identifying may remain. Generic
-# remapped (/xproxy-src, /cargo-home) and toolchain (/rustc/...) paths are
-# expected and fine.
-# ---------------------------------------------------------------------------
 leaks=0
 echo "==> path hygiene check on ${BIN}"
 for bad in "${REPO_ROOT}" "${CARGO_HOME_RESOLVED}"; do
@@ -141,14 +100,14 @@ if [[ "${TARGET_ARCH}" == "${HOST_ARCH}" && "${TARGET_OS}" == "${HOST_OS}" ]]; t
         echo "FAIL: ${TARGET} xproxy version failed: ${version_output}" >&2
         exit 1
     fi
-    expected_output="xproxy ${EXPECTED_VERSION}"
+    expected_output="XProxy ${EXPECTED_VERSION} · Tree-shaped multi-hop proxy · by Xyuxu"
     if [[ "${version_output}" != "${expected_output}" ]]; then
         echo "FAIL: ${TARGET} xproxy version output '${version_output}' != '${expected_output}'" >&2
         exit 1
     fi
     echo "PASS: ${version_output}"
 else
-    echo "SKIP: ${TARGET} is not runnable on ${HOST_TRIPLE}; expected output: xproxy ${EXPECTED_VERSION}"
+    echo "SKIP: ${TARGET} is not runnable on ${HOST_TRIPLE}; expected output: XProxy ${EXPECTED_VERSION} · Tree-shaped multi-hop proxy · by Xyuxu"
 fi
 
 echo "==> static link check"

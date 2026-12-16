@@ -1,5 +1,3 @@
-//! End-to-end control-frontend wiring against the real hub runtime.
-
 use std::net::TcpListener;
 use std::process::Stdio;
 use std::time::Duration;

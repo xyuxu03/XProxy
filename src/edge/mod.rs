@@ -1,19 +1,3 @@
-//! Edge runtime and the frozen public entry point (design-v3 §3).
-//!
-//! ```rust,ignore
-//! let code = xproxy::edge::run(xproxy::edge::EdgeConfig {
-//!     listen: None,
-//!     connect: Some("127.0.0.1:9999".into()),
-//!     passwd: Some("secret".into()),
-//! }).await;
-//! ```
-//!
-//! Boot sequence: spawn the node driver + executor ops, attach the uplink
-//! (retrying with capped backoff until it sticks) and/or listen for child
-//! edges. Labels default to `edge@<connect-target>` (or `edge@L-<listen>`),
-//! which stays stable across restarts — that is what lets the hub re-arm
-//! remote-forward tunnels after an edge process restart.
-
 pub mod runtime;
 
 pub use runtime::{EdgeHandle, EdgeNodeOps};
@@ -29,27 +13,17 @@ use crate::transport::{
 };
 use crate::wire::driver::{spawn_driver, DriverConfig};
 
-/// Edge startup configuration (frozen contract).
 #[derive(ClapArgs, Debug, Clone, Default)]
 pub struct EdgeConfig {
-    /// Listen for a hub connection, e.g. 0.0.0.0:8888 (for chained edges or
-    /// hub-dials-edge deployments).
     pub listen: Option<String>,
-    /// Connect to a hub listener, e.g. 10.0.0.5:9999.
     pub connect: Option<String>,
-    /// Shared password for per-hop Noise authentication.
     pub passwd: Option<String>,
-    /// Transport selection for every link. TCP by default; WS/WSS and the
-    /// connection tunables are wired through the same code path.
     #[clap(skip)]
     pub transport: LinkConfig,
 }
 
-/// Compat alias for the clap-based entry in `src/main.rs`.
 pub type Args = EdgeConfig;
 
-/// Stable label derived from the configuration so a restart with the same
-/// argv re-attaches to the same hub-side tunnels.
 pub fn default_label(cfg: &EdgeConfig) -> String {
     match (&cfg.connect, &cfg.listen) {
         (Some(c), _) => format!("edge@{c}"),
@@ -58,8 +32,6 @@ pub fn default_label(cfg: &EdgeConfig) -> String {
     }
 }
 
-/// Driver config with Noise framing consistent with the transport mode: TCP
-/// links carry the u16 length prefix, WS/WSS links are message-framed.
 fn driver_config(
     id: crate::core::PeerId,
     role: Role,
@@ -78,8 +50,6 @@ fn driver_config(
     cfg
 }
 
-/// Effective reconnect policy: an explicit CLI/library policy wins; otherwise
-/// preserve the historical edge fallback (5s ceiling).
 fn retry_policy_for(cfg: &LinkConfig) -> RetryPolicy {
     cfg.retry.clone().unwrap_or(RetryPolicy {
         initial: Duration::from_millis(500),
@@ -90,11 +60,6 @@ fn retry_policy_for(cfg: &LinkConfig) -> RetryPolicy {
     })
 }
 
-/// Replace the interim uplink dial loop with the reviewed transport
-/// supervisor: `Up` attaches the uplink, `Down` relies on the real
-/// PeerSession teardown via the transport liveness watch, `Retrying`/`GaveUp`
-/// surface the reconnect policy. Every re-attach triggers topology resync
-/// from the hub (§7.6).
 fn spawn_supervised_uplink(
     transport: Arc<XT>,
     connect: String,
@@ -140,18 +105,11 @@ fn spawn_supervised_uplink(
     })
 }
 
-/// Run the edge until the platform shutdown wait fires; returns the
-/// process exit code (130 interrupt-style / 143 terminate-style).
 pub async fn run(cfg: EdgeConfig) -> i32 {
     if cfg.listen.is_none() && cfg.connect.is_none() {
         eprintln!("[-] either --listen or --connect is required");
         return crate::core::exit::USAGE;
     }
-    // Credential gate BEFORE any listener or outbound connection is opened
-    // (and before the driver or transport exist: there is nothing to
-    // clean up behind this check). Edge links authenticate through a
-    // Noise PSK derived from --passwd, so a missing, empty or
-    // whitespace-only password is a startup usage error — not a warning.
     let passwd = match cfg.passwd.clone() {
         Some(passwd) if !passwd.trim().is_empty() => passwd,
         _ => {
@@ -185,17 +143,12 @@ pub async fn run(cfg: EdgeConfig) -> i32 {
         ops,
     );
 
-    // The parent-down notify stays available to the runtime's link-down hook
-    // (`EdgeHandle`); reconnect itself is now driven by the transport
-    // supervisor's Up/Down events.
     let parent_down = Arc::new(tokio::sync::Notify::new());
     let _ = slot.set(EdgeHandle {
         driver: Arc::clone(&driver),
         parent_down: Arc::clone(&parent_down),
     });
 
-    // Uplink supervisor: dial until attached, reattach after loss. Every
-    // re-attach triggers topology resync from the hub (§7.6).
     if let Some(connect) = cfg.connect.clone() {
         spawn_supervised_uplink(
             Arc::clone(&transport),
@@ -205,8 +158,6 @@ pub async fn run(cfg: EdgeConfig) -> i32 {
         );
     }
 
-    // Downstream listener: hub dials in, or chained edges attach here. A Hub
-    // peer becomes our parent; an Edge peer becomes our child.
     if let Some(listen) = cfg.listen.clone() {
         let listener = match Arc::clone(&transport).bind(&listen).await {
             Ok(l) => l,
@@ -240,10 +191,6 @@ pub async fn run(cfg: EdgeConfig) -> i32 {
         });
     }
 
-    // Wait for shutdown; edges are unattended. The platform wait maps the
-    // event onto the contractual exit code (130 interrupt-style, 143
-    // terminate-style) — cleanup happens through the existing drop/cancel
-    // paths the runtime already owns.
     let mut shutdown = match crate::platform::signal::Shutdown::install() {
         Ok(shutdown) => shutdown,
         Err(e) => {
@@ -264,16 +211,10 @@ fn init_tracing() {
         .try_init();
 }
 
-/// Startup credential-gate coverage: unusable passwords must reject with
-/// the usage exit BEFORE any listener or outbound connection is opened,
-/// and a valid password must pass the gate so startup proceeds unchanged.
 #[cfg(test)]
 mod credential_gate_tests {
     use super::*;
 
-    /// A port deliberately kept bound by a probe listener (see the hub
-    /// twin of this harness for the differential rationale: a gate hit is
-    /// exit 2, real listener work is a bind failure with exit 6).
     fn taken_port() -> (std::net::TcpListener, String) {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe listener");
         let port = probe.local_addr().expect("local addr").port();
@@ -289,8 +230,6 @@ mod credential_gate_tests {
         }
     }
 
-    /// Missing, empty and whitespace-only passwords are all usage errors
-    /// (exit 2) raised before any socket work.
     #[tokio::test]
     async fn unusable_passwd_rejects_startup_before_any_listener() {
         for bad in [None, Some(String::new()), Some("  \n\t ".into())] {
@@ -307,10 +246,6 @@ mod credential_gate_tests {
         }
     }
 
-    /// The valid case: the gate accepts the password (spaces preserved —
-    /// only whitespace-only is rejected) and startup proceeds to real
-    /// listener work, observable as the probe port refusing the bind with
-    /// the transport exit instead of the usage exit.
     #[tokio::test]
     async fn valid_passwd_passes_the_gate_and_startup_proceeds() {
         let (_probe, listen) = taken_port();

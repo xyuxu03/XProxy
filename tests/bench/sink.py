@@ -24,7 +24,5 @@ while True:
         if not block:
             break
         got += len(block)
-    # Confirm the full payload was drained so the pump's elapsed window
-    # includes the complete delivery through the tunnel.
     conn.sendall(b"K")
     conn.close()

@@ -1,5 +1,3 @@
-//! Real two-hop end-to-end tests: hub -> edge1 -> edge2 -> HTTP target.
-
 mod common;
 
 use std::future::Future;
@@ -210,7 +208,6 @@ impl TwoHop {
         let setup: Result<(u64, String, u64), String> = async {
             within(expect_hello(&mut reader)).await?;
 
-            // Wait for edge1 first, so edge1 knows its root before edge2 attaches.
             send_request(
                 &mut hub_stdin,
                 json!({"v":1,"id":"w1","type":"request","cmd":"wait","args":{"count":1,"timeout_seconds":20}}),
@@ -468,7 +465,6 @@ async fn two_hop_file_push_pull_roundtrip_via_deep_edge() {
     let remote = base.join("remote.bin");
     let pulled = base.join("pulled.bin");
 
-    // 300 KiB with non-UTF8 bytes, long runs and repeating data across chunks.
     let mut payload = vec![0u8; 300 * 1024];
     for (index, byte) in payload.iter_mut().enumerate() {
         *byte = match (index / 4096) % 5 {
@@ -502,8 +498,6 @@ async fn two_hop_file_push_pull_roundtrip_via_deep_edge() {
             return Err(format!("file push byte count mismatch: {push}"));
         }
 
-        // Current backend exposes only `bytes`; there is no path/checksum metadata
-        // to validate, so the file contents below are the source of truth.
         let remote_bytes = std::fs::read(&remote)
             .map_err(|error| format!("read remote {}: {error}", remote.display()))?;
         let remote_hash = sha256_hex(&remote_bytes);
@@ -725,16 +719,9 @@ async fn two_hop_exec_returns_real_output_from_deep_edge() {
         .await
         .expect("two-hop setup");
     let expected = format!("xproxy-two-hop-exec-{}", h.target_port);
-    // Platform shell selection: `printf` (no newline) on Unix; the
-    // `set /p` prompt trick on Windows prints without a newline too.
     #[cfg(unix)]
     let command = format!("printf {expected}");
     #[cfg(windows)]
-    // The quoted prompt keeps the trailing `2>&1` (added by the platform
-    // shell) out of the printed text, and the explicit `& exit 0` defines
-    // the SUCCESS status of the probe: `set /p` ends with errorlevel 1 on
-    // the `<nul` EOF, which would otherwise fake a failed exec. Output is
-    // still asserted byte-exact.
     let command = format!("<nul set /p \"xp={expected}\" & exit 0");
 
     let setup: Result<(), String> = async {

@@ -1,22 +1,3 @@
-//! Command model, executor, JSONL and TTY frontends. Owner: agent C.
-//!
-//! The control plane is the agent-facing surface of XProxy. It is shared by
-//! three frontends:
-//!
-//! * interactive TTY ([`frontend::run_tty`]);
-//! * `-c`/`--script` batches ([`frontend::run_script`]);
-//! * JSONL on stdin/stdout ([`frontend::run_jsonl`]).
-//!
-//! All three parse into the single [`Command`] enum and execute through
-//! [`Executor`]. The runtime is reached through the [`Backend`] trait, so the
-//! grammar, JSONL envelope and exit codes are unit-testable without a network.
-//!
-//! ```text
-//! {"v":1,"type":"event","event":"hello","data":{...}}
-//! {"v":1,"id":"a1","type":"request","cmd":"proxy socks","args":{"listen":"127.0.0.1:1080"}}
-//! {"v":1,"id":"a1","type":"result","cmd":"proxy socks","ok":true,"data":{"tunnel_id":"t1"}}
-//! ```
-
 pub mod backend;
 pub mod command;
 pub mod error;

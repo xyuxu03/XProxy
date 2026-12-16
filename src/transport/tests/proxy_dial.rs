@@ -1,13 +1,9 @@
-//! Proxy dialing (HTTP CONNECT, SOCKS5) and link timeout behavior.
-
 use std::time::Duration;
 
 use super::*;
 use crate::transport::config::{LinkConfig, ProxyConfig, TransportMode};
 use crate::transport::{Transport, XT};
 
-/// Minimal SOCKS5 server: handshake (optional user/pass), then raw pipe to
-/// the requested loopback target.
 async fn spawn_socks5(auth: Option<(&str, &str)>) -> anyhow::Result<std::net::SocketAddr> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -36,7 +32,6 @@ async fn spawn_socks5(auth: Option<(&str, &str)>) -> anyhow::Result<std::net::So
                         return;
                     }
                     let _ = sock.write_all(&[5, 2]).await;
-                    // RFC 1929 subnegotiation: ver(1) ulen(1) uname plen(1) passwd
                     let mut ver = [0u8; 1];
                     if sock.read_exact(&mut ver).await.is_err() {
                         return;
@@ -74,7 +69,6 @@ async fn spawn_socks5(auth: Option<(&str, &str)>) -> anyhow::Result<std::net::So
                     }
                     let _ = sock.write_all(&[5, 0]).await;
                 }
-                // CONNECT request.
                 let mut hdr = [0u8; 4];
                 if sock.read_exact(&mut hdr).await.is_err() {
                     return;
@@ -139,7 +133,6 @@ async fn spawn_socks5(auth: Option<(&str, &str)>) -> anyhow::Result<std::net::So
     Ok(addr)
 }
 
-/// Minimal HTTP CONNECT proxy: answer 200 then raw pipe.
 async fn spawn_http_proxy() -> anyhow::Result<std::net::SocketAddr> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -227,7 +220,6 @@ async fn tcp_via_socks5_with_auth() -> anyhow::Result<()> {
     let mut link = transport.connect(&target.to_string()).await?;
     roundtrip(&mut link, b"via socks5+auth").await?;
 
-    // Wrong credentials must fail the handshake.
     let transport = proxied_transport(&format!("socks5://alice:wrong@{proxy}")).await?;
     assert!(transport.connect(&target.to_string()).await.is_err());
     Ok(())
@@ -245,7 +237,6 @@ async fn tcp_via_http_connect_proxy() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn ws_via_socks5_proxy() -> anyhow::Result<()> {
-    // WS over a SOCKS5 tunnel to a local WS listener.
     let cfg = LinkConfig::new(TransportMode::Ws);
     let listener = XT::new(cfg)?.bind("127.0.0.1:0").await?;
     let ws_addr = listener.local_addr()?;
@@ -269,7 +260,6 @@ async fn ws_via_socks5_proxy() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Idle read timeout: a silent peer must surface as `TimedOut`.
 #[tokio::test]
 async fn idle_read_timeout() -> anyhow::Result<()> {
     let cfg = LinkConfig {
@@ -280,12 +270,11 @@ async fn idle_read_timeout() -> anyhow::Result<()> {
     let listener = transport.bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     tokio::spawn(async move {
-        // Accept and hold the link open without ever writing.
         let (link, _) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(_) => return,
         };
-        std::future::pending::<()>().await; // hold forever
+        std::future::pending::<()>().await;
         drop(link);
     });
     let mut client = transport.connect(&addr.to_string()).await?;
@@ -297,7 +286,6 @@ async fn idle_read_timeout() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Write timeout with a never-writable mock stream (deterministic).
 #[tokio::test]
 async fn write_timeout_mock() {
     use crate::transport::link::{Link, LinkFraming};
@@ -345,7 +333,6 @@ async fn write_timeout_mock() {
     assert!(!link.is_alive());
 }
 
-/// `recv_frame`/`send_frame` are rejected on LengthPrefixed links.
 #[tokio::test]
 async fn frame_api_rejected_on_tcp() -> anyhow::Result<()> {
     let transport = XT::new(LinkConfig::new(TransportMode::Tcp))?;
@@ -360,7 +347,6 @@ async fn frame_api_rejected_on_tcp() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Liveness: dropping a link flips its `alive_rx` watch.
 #[tokio::test]
 async fn liveness_watch_on_drop() -> anyhow::Result<()> {
     let transport = XT::new(LinkConfig::new(TransportMode::Tcp))?;
@@ -373,7 +359,6 @@ async fn liveness_watch_on_drop() -> anyhow::Result<()> {
     let mut alive = client.alive_rx();
     assert!(client.is_alive());
     drop(client);
-    // The watch flips to false (or its sender is dropped entirely).
     let flipped = tokio::time::timeout(Duration::from_secs(1), async {
         loop {
             if !*alive.borrow_and_update() {
@@ -390,12 +375,7 @@ async fn liveness_watch_on_drop() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// HTTP CONNECT proxy that answers with the 200 header and an early
-/// target payload coalesced into a single TCP write, then pipes raw traffic
-/// to the requested target (echo server).
 async fn spawn_http_proxy_early_data(greeting: Vec<u8>) -> anyhow::Result<std::net::SocketAddr> {
-    // Only spawns the echo server; its address reaches the proxy via the
-    // CONNECT request line.
     let _target = spawn_echo_tcp().await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -406,7 +386,6 @@ async fn spawn_http_proxy_early_data(greeting: Vec<u8>) -> anyhow::Result<std::n
             };
             let greeting = greeting.clone();
             tokio::spawn(async move {
-                // Read the CONNECT request head.
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 512];
                 loop {
@@ -436,8 +415,6 @@ async fn spawn_http_proxy_early_data(greeting: Vec<u8>) -> anyhow::Result<std::n
                 else {
                     return;
                 };
-                // Header terminator and early target payload in ONE write —
-                // the client must observe the payload despite the coalescing.
                 let mut response = b"HTTP/1.1 200 Connection established\r\n\r\n".to_vec();
                 response.extend_from_slice(&greeting);
                 if sock.write_all(&response).await.is_err() {
@@ -450,9 +427,6 @@ async fn spawn_http_proxy_early_data(greeting: Vec<u8>) -> anyhow::Result<std::n
     Ok(addr)
 }
 
-/// A single early payload coalesced into the CONNECT response must be
-/// delivered intact, readable before the client sends anything, with the
-/// tunnel fully usable afterwards.
 #[tokio::test]
 async fn http_connect_replays_early_target_data() -> anyhow::Result<()> {
     let target = spawn_echo_tcp().await?;
@@ -462,18 +436,14 @@ async fn http_connect_replays_early_target_data() -> anyhow::Result<()> {
     let transport = proxied_transport(&format!("http://{proxy}")).await?;
     let mut link = transport.connect(&target.to_string()).await?;
 
-    // The target spoke first: read its payload before sending anything.
     let mut got = vec![0u8; greeting.len()];
     link.read_exact(&mut got).await?;
     assert_eq!(got, greeting, "early target data must not be dropped");
 
-    // The tunnel continues to work normally after the replay.
     roundtrip(&mut link, b"after greeting").await?;
     Ok(())
 }
 
-/// HTTP CONNECT proxy that answers with a single write whose header
-/// terminator sits beyond the 16 KiB cap.
 async fn spawn_http_proxy_over_cap(pad: usize) -> anyhow::Result<std::net::SocketAddr> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -495,7 +465,6 @@ async fn spawn_http_proxy_over_cap(pad: usize) -> anyhow::Result<std::net::Socke
                         break;
                     }
                 }
-                // Delimiter position ~pad bytes in: beyond the client's cap.
                 let mut response =
                     format!("HTTP/1.1 200 OK\r\nX-Pad: {}\r\n", "x".repeat(pad)).into_bytes();
                 response.extend_from_slice(b"\r\n\r\n");
@@ -506,8 +475,6 @@ async fn spawn_http_proxy_over_cap(pad: usize) -> anyhow::Result<std::net::Socke
     Ok(addr)
 }
 
-/// A CONNECT response whose header terminator lies beyond the 16 KiB cap is
-/// rejected outright, even though a delimiter exists.
 #[tokio::test]
 async fn http_connect_rejects_over_cap_header() -> anyhow::Result<()> {
     let target = spawn_echo_tcp().await?;
@@ -526,12 +493,9 @@ async fn http_connect_rejects_over_cap_header() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A malformed proxy URL must not echo credentials into the error, while the
-/// host (diagnostically useful) survives.
 #[tokio::test]
 async fn malformed_proxy_url_error_hides_credentials() -> anyhow::Result<()> {
     let target = spawn_echo_tcp().await?;
-    // Unterminated IPv6 literal: parse fails after the userinfo is stripped.
     let cfg = LinkConfig {
         proxy: Some(ProxyConfig::new("socks5://alice:s3cret@[::1")),
         ..LinkConfig::new(TransportMode::Tcp)
@@ -547,11 +511,8 @@ async fn malformed_proxy_url_error_hides_credentials() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A dial failure against a credential-bearing proxy URL must redact the
-/// userinfo everywhere in the error chain.
 #[tokio::test]
 async fn dial_failure_error_hides_credentials() -> anyhow::Result<()> {
-    // A port with nothing listening: the dial fails fast on loopback.
     let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let dead_port = dead.local_addr()?.port();
     drop(dead);
@@ -578,9 +539,6 @@ async fn dial_failure_error_hides_credentials() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A silent HTTPS proxy (accepts TCP, never starts TLS) must fail promptly at
-/// the single negotiation budget; a working proxy then roundtrips normally
-/// under the same tight budget.
 #[tokio::test]
 async fn https_proxy_tls_timeout_when_silent() -> anyhow::Result<()> {
     let silent = spawn_silent_tcp_server().await?;
@@ -610,7 +568,6 @@ async fn https_proxy_tls_timeout_when_silent() -> anyhow::Result<()> {
         "expected a timeout error, got {err:#}"
     );
 
-    // Successful proxy behavior under the same tight budget.
     let proxy = spawn_http_proxy().await?;
     let target = spawn_echo_tcp().await?;
     let cfg = LinkConfig {
@@ -624,11 +581,8 @@ async fn https_proxy_tls_timeout_when_silent() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A SOCKS5 proxy that consumes the greeting and then stalls must hit the
-/// single negotiation budget promptly; a working SOCKS5 proxy then roundtrips.
 #[tokio::test]
 async fn socks5_negotiation_timeout_when_stalled_after_greeting() -> anyhow::Result<()> {
-    // Accepts the greeting exchange, then never replies.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let stalled = listener.local_addr()?;
     tokio::spawn(async move {
@@ -648,8 +602,6 @@ async fn socks5_negotiation_timeout_when_stalled_after_greeting() -> anyhow::Res
                 if sock.read_exact(&mut methods).await.is_err() {
                     return;
                 }
-                // Greeting fully consumed: stall without replying. The socket
-                // is kept open (not dropped) so the client stays stuck.
                 std::future::pending::<()>().await;
                 drop(sock);
             });
@@ -682,7 +634,6 @@ async fn socks5_negotiation_timeout_when_stalled_after_greeting() -> anyhow::Res
         "expected a timeout error, got {err:#}"
     );
 
-    // Successful proxy behavior under the same tight budget.
     let proxy = spawn_socks5(None).await?;
     let target = spawn_echo_tcp().await?;
     let cfg = LinkConfig {

@@ -1,14 +1,3 @@
-//! TLS (WSS) support on the `ring` provider — never aws-lc-rs, never
-//! native-tls/openssl.
-//!
-//! Provides:
-//! * CA verification against the embedded webpki roots plus optional custom
-//!   PEM bundles;
-//! * `-tls-skip-verify` for self-signed lab endpoints;
-//! * SHA-256 certificate fingerprint pinning;
-//! * SNI override;
-//! * mTLS on both ends (client cert presentment, server-side verification).
-
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{bail, Context};
@@ -20,9 +9,6 @@ use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, S
 use crate::transport::config::{TlsClientConfig, TlsServerConfig};
 use crate::transport::fingerprint::{parse_fingerprint, sha256, to_hex};
 
-/// Install the `ring` crypto provider as the process default exactly once.
-/// Every config built here also passes the provider explicitly, so the
-/// process never accidentally links or selects aws-lc-rs.
 pub(crate) fn ensure_ring_provider() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
@@ -31,18 +17,13 @@ pub(crate) fn ensure_ring_provider() {
     });
 }
 
-/// The `ring` provider, selected explicitly. The crate enables *only* the
-/// `ring` feature of rustls (aws-lc-rs is never compiled in), and we pass
-/// the provider into every config so no implicit selection can occur.
 fn ring_provider() -> CryptoProvider {
-    #[allow(deprecated)] // "no support for post-quantum algorithms": by design
+    #[allow(deprecated)]
     {
         rustls::crypto::ring::default_provider()
     }
 }
 
-/// Build a client `ClientConfig` from the dial-side policy. The verification
-/// name (SNI) is resolved separately by [`server_name`].
 pub(crate) fn client_config(cfg: &TlsClientConfig) -> anyhow::Result<ClientConfig> {
     let provider = ring_provider();
     let sig_algs = provider.signature_verification_algorithms;
@@ -99,7 +80,6 @@ pub(crate) fn client_config(cfg: &TlsClientConfig) -> anyhow::Result<ClientConfi
     Ok(config)
 }
 
-/// Build a server `ServerConfig` from the listener-side policy.
 pub(crate) fn server_config(cfg: &TlsServerConfig) -> anyhow::Result<ServerConfig> {
     let provider = ring_provider();
     let builder = ServerConfig::builder_with_provider(provider.into())
@@ -133,16 +113,12 @@ pub(crate) fn server_config(cfg: &TlsServerConfig) -> anyhow::Result<ServerConfi
         .context("tls server certificate/key")
 }
 
-/// SHA-256 fingerprint of the first PEM certificate in `pem` (hex, lowercase).
-#[allow(dead_code)] // test + future core-layer use
+#[allow(dead_code)]
 pub(crate) fn pem_fingerprint(pem: &[u8]) -> anyhow::Result<String> {
     let certs = parse_pem_certs(pem).context("parse certificate PEM")?;
     let first = certs.first().context("PEM contains no certificate")?;
     Ok(to_hex(&sha256(first.as_ref())))
 }
-
-// ---------------------------------------------------------------------------
-// helpers
 
 fn load_cert_and_key(
     cert: &std::path::Path,
@@ -175,8 +151,6 @@ fn add_pem_certs(store: &mut RootCertStore, pem: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Resolve the TLS SNI / verification name: explicit override wins, else the
-/// dial host with IPv6 brackets stripped.
 pub(crate) fn server_name(
     cfg: &TlsClientConfig,
     host: &str,
@@ -186,11 +160,6 @@ pub(crate) fn server_name(
     ServerName::try_from(name.to_string()).context("tls server name")
 }
 
-// ---------------------------------------------------------------------------
-// custom server verifiers
-
-/// Accepts any server certificate; handshake signatures are still checked
-/// cryptographically, so the peer must hold the private key it presents.
 #[derive(Debug)]
 struct SkipVerify {
     sig_algs: WebPkiSupportedAlgorithms,
@@ -231,8 +200,6 @@ impl ServerCertVerifier for SkipVerify {
     }
 }
 
-/// Pins the SHA-256 fingerprint of the server's leaf certificate; replaces
-/// chain and name validation entirely (TOFU-style trust-on-first-pin).
 #[derive(Debug)]
 struct FingerprintVerifier {
     expected: [u8; 32],

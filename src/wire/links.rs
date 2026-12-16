@@ -1,22 +1,15 @@
-//! Link registry owned by each node driver (no package globals, §7.1).
-
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use crate::core::PeerId;
 use crate::wire::session::PeerSession;
 
-/// How a link relates to this node in the tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkClass {
-    /// Rootward link (an edge's single uplink; the hub has none).
     Parent,
-    /// A downstream child link.
     Child,
 }
 
-/// Registry of live peer sessions, keyed by remote id. The registry *is*
-/// owned state of the node driver — this struct is just a handle to it.
 #[derive(Clone)]
 pub struct LinkSet {
     inner: Arc<RwLock<HashMap<PeerId, PeerSession>>>,

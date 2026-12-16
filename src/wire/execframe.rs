@@ -1,50 +1,18 @@
-//! Framed exec data protocol (design-v3 §4.3 exec sessions).
-//!
-//! The exec data stream is full-duplex. Since this task the data direction
-//! carries typed frames instead of raw child bytes:
-//!
-//! ```text
-//! DATA   frame: 0x01 [u32 BE len] [len bytes of child output]
-//! STATUS frame: 0x02 [u8 kind]   [u32 BE code]    (exactly one, terminal)
-//! ```
-//!
-//! Rationale: raw output plus "magic string suffix" heuristics cannot
-//! distinguish arbitrary child output (which may contain the marker) from
-//! real termination, and could not carry the true exit status. Framed
-//! typed output + an explicit terminal status frame is unambiguous, still
-//! half-close friendly (the sender FINs after STATUS), and preserves both
-//! stdin handling (the reverse direction is untouched) and request ids.
-//!
-//! STATUS kinds:
-//! * [`EXEC_STATUS_EXIT`]   — normal exit, `code` = the child's exit code;
-//! * [`EXEC_STATUS_SIGNAL`] — terminated by signal, `code` = signal number;
-//! * [`EXEC_STATUS_UNKNOWN`]— termination not observed (watchdog, cut link).
-
 use crate::core::{Error, Result};
 
-/// Frame type: one chunk of child output.
 pub const EXEC_FRAME_DATA: u8 = 0x01;
-/// Frame type: terminal status (exactly one per session, then FIN).
 pub const EXEC_FRAME_STATUS: u8 = 0x02;
 
-/// Status kind: normal exit (code = exit code).
 pub const EXEC_STATUS_EXIT: u8 = 1;
-/// Status kind: killed by a signal (code = signal number).
 pub const EXEC_STATUS_SIGNAL: u8 = 2;
-/// Status kind: termination not observed.
 pub const EXEC_STATUS_UNKNOWN: u8 = 3;
 
-/// Chunk size the sender splits child output into.
 pub const EXEC_CHUNK: usize = 32 * 1024;
 
-/// The child's honest terminal status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecStatus {
-    /// Exited normally with this code (may be nonzero — still *completed*).
     Exit(i32),
-    /// Killed by this signal before producing an exit code.
     Signal(i32),
-    /// Termination unobserved (deadline/watchdog/cut link).
     Unknown,
 }
 
@@ -64,7 +32,6 @@ impl ExecStatus {
         }
     }
 
-    /// Machine-readable kind byte + code for the STATUS frame.
     fn parts(&self) -> (u8, u32) {
         match self {
             ExecStatus::Exit(c) => (EXEC_STATUS_EXIT, *c as u32),
@@ -101,14 +68,12 @@ impl std::fmt::Display for ExecStatus {
     }
 }
 
-/// One decoded exec frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExecFrame {
     Data(Vec<u8>),
     Status(ExecStatus),
 }
 
-/// Encode a DATA frame for `bytes` (caller may chunk with [`EXEC_CHUNK`]).
 pub fn encode_data_frame(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(5 + bytes.len());
     out.push(EXEC_FRAME_DATA);
@@ -117,7 +82,6 @@ pub fn encode_data_frame(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Encode the terminal STATUS frame.
 pub fn encode_status_frame(status: ExecStatus) -> Vec<u8> {
     let (kind, code) = status.parts();
     let mut out = Vec::with_capacity(6);
@@ -127,9 +91,6 @@ pub fn encode_status_frame(status: ExecStatus) -> Vec<u8> {
     out
 }
 
-/// Read exactly one frame. `first` is the already-read frame-type byte when
-/// the caller pre-reads (the collector reads the type eagerly so it can
-/// enforce the output cap before trusting the advertised length).
 pub async fn read_frame<R>(r: &mut R, first: Option<u8>, remaining_cap: usize) -> Result<ExecFrame>
 where
     R: tokio::io::AsyncRead + Unpin,

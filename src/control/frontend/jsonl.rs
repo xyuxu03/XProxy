@@ -1,5 +1,3 @@
-//! JSONL request/result frontend with idle runtime event streaming.
-
 use std::io::{self, Write};
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
@@ -12,7 +10,6 @@ use crate::control::jsonl::{self, EventLine, RequestLine};
 
 use super::listen_address;
 
-/// JSONL request/result loop. Emits `hello` first, then one result per request.
 pub async fn run_jsonl<B: Backend, R: AsyncBufRead + Unpin, W: Write>(
     exec: &Executor<B>,
     input: R,
@@ -144,7 +141,6 @@ pub async fn run_jsonl<B: Backend, R: AsyncBufRead + Unpin, W: Write>(
     0
 }
 
-/// Write a runtime event using the existing JSONL event envelope.
 fn write_control_event<W: Write>(out: &mut W, event: &ControlEvent) -> io::Result<()> {
     let line = EventLine {
         v: jsonl::PROTOCOL_VERSION,

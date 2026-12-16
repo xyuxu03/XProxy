@@ -1,6 +1,3 @@
-//! [`Link`], [`Listener`] and the liveness plumbing shared with the
-//! reconnect supervisor.
-
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -16,28 +13,15 @@ use tokio::time::Sleep;
 use crate::transport::config::LinkConfig;
 use crate::transport::ws::WsIo;
 
-/// Object-safe read+write alias so `Link` can box TCP, TLS and WS streams
-/// uniformly. `Unpin` is part of the alias to keep `Box<dyn …>` `Unpin`,
-/// which the frozen contract requires of `Link`.
 pub trait AsyncReadWrite: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> AsyncReadWrite for T {}
 
-/// Framing dialect a [`Link`] speaks, consumed by the wire layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkFraming {
-    /// Plain byte stream (TCP/TLS): the wire layer must prefix every Noise
-    /// message with its `u16` length (`length_delimited(u16)`).
     LengthPrefixed,
-    /// Message-oriented (WS/WSS): one `poll_write`/`write_all` emits exactly
-    /// one binary WebSocket message and reads never concatenate two messages,
-    /// so the wire layer can send one Noise message per frame without any
-    /// extra length prefix (design §4.2).
     Message,
 }
 
-/// Shared liveness state: `true` while the link is usable, flipped to `false`
-/// on drop, IO error or timeout. The supervisor (and the topology layer via
-/// [`Link::alive_rx`]) awaits the flip to trigger resync.
 #[derive(Debug)]
 pub(crate) struct Alive {
     tx: watch::Sender<bool>,
@@ -49,7 +33,6 @@ impl Alive {
         (Arc::new(Self { tx }), rx)
     }
 
-    /// Mark dead; idempotent.
     pub(crate) fn kill(&self) {
         self.tx.send_if_modified(|alive| {
             if *alive {
@@ -63,14 +46,10 @@ impl Alive {
 }
 
 pub(crate) enum Inner {
-    /// TCP / TLS byte stream.
     Stream(Box<dyn AsyncReadWrite>),
-    /// WebSocket adapter with message-boundary preserving semantics.
     Ws(WsIo),
 }
 
-/// Cheap non-cryptographic randomness (xorshift32), used for backoff jitter
-/// and WS padding. Not for secrets.
 pub(crate) fn random_u32() -> u32 {
     use std::sync::atomic::{AtomicU32, Ordering};
     static COUNTER: AtomicU32 = AtomicU32::new(0x2545_f491);
@@ -85,8 +64,6 @@ pub(crate) fn random_u32() -> u32 {
     x
 }
 
-/// A single established transport link: `AsyncRead + AsyncWrite + Send + Unpin`,
-/// ready for Noise framing and yamux.
 pub struct Link {
     inner: Inner,
     framing: LinkFraming,
@@ -96,7 +73,6 @@ pub struct Link {
     write_timer: Option<Pin<Box<Sleep>>>,
     write_in_flight: bool,
     state: Arc<Alive>,
-    /// Accept-concurrency permit; released when the link is dropped.
     _permit: Option<OwnedSemaphorePermit>,
 }
 
@@ -132,7 +108,6 @@ impl Link {
         }
     }
 
-    /// Build a link around a ready-made stream (test/embedding helper).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn from_stream(
         io: Box<dyn AsyncReadWrite>,
@@ -154,7 +129,6 @@ impl Link {
         }
     }
 
-    /// Fresh stream link (TCP or TLS) with a new liveness channel.
     pub(crate) fn new_stream(
         io: Box<dyn AsyncReadWrite>,
         framing: LinkFraming,
@@ -164,14 +138,11 @@ impl Link {
         Self::new(Inner::Stream(io), framing, cfg, state, None)
     }
 
-    /// Fresh WebSocket link with a new liveness channel.
     pub(crate) fn new_ws(ws: WsIo, cfg: &LinkConfig) -> Self {
         let (state, _) = Alive::new();
         Self::new_ws_with(ws, cfg, state, None)
     }
 
-    /// WebSocket link sharing an existing liveness channel and accept-concurrency
-    /// permit (listener side): the permit is held until the link is dropped.
     pub(crate) fn new_ws_with(
         ws: WsIo,
         cfg: &LinkConfig,
@@ -181,8 +152,6 @@ impl Link {
         Self::new(Inner::Ws(ws), LinkFraming::Message, cfg, state, permit)
     }
 
-    /// Build a WS link around a ready-made adapter with explicit timeouts
-    /// (test helper for the write state machine).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn from_ws(
         ws: WsIo,
@@ -203,18 +172,14 @@ impl Link {
         }
     }
 
-    /// Framing dialect for the wire layer.
     pub fn framing(&self) -> LinkFraming {
         self.framing
     }
 
-    /// Watch side of the liveness channel: fires once when the link dies
-    /// (EOF, IO error, timeout or drop). Initial value is `true`.
     pub fn alive_rx(&self) -> watch::Receiver<bool> {
         self.state.tx.subscribe()
     }
 
-    /// Current liveness snapshot.
     pub fn is_alive(&self) -> bool {
         *self.state.tx.borrow()
     }
@@ -223,8 +188,6 @@ impl Link {
         self.state.kill();
     }
 
-    /// Send one framed message (WS links only): the payload becomes exactly
-    /// one binary WebSocket message, i.e. one unit for the Noise layer.
     pub async fn send_frame(&mut self, data: &[u8]) -> std::io::Result<()> {
         match &mut self.inner {
             Inner::Ws(_) => self.write_all(data).await,
@@ -235,8 +198,6 @@ impl Link {
         }
     }
 
-    /// Receive one framed message into `buf` (WS links only); returns its
-    /// length. Never merges two messages.
     pub async fn recv_frame(&mut self, buf: &mut BytesMut) -> std::io::Result<usize> {
         match &mut self.inner {
             Inner::Ws(ws) => ws.recv_message(buf).await,
@@ -283,12 +244,10 @@ impl AsyncRead for Link {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = &mut *self;
-        // Poll the stream first: data available exactly at deadline expiry
-        // must win over the timer.
         match this.inner.poll_read_inner(cx, buf) {
             Poll::Ready(Ok(())) => {
                 if buf.filled().is_empty() {
-                    this.kill(); // EOF
+                    this.kill();
                 } else if let Some(idle) = this.idle_timeout {
                     let timer = this
                         .read_timer
@@ -327,9 +286,6 @@ impl AsyncWrite for Link {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = &mut *self;
-        // A dead link (previous error, EOF or timeout) must not accept new
-        // writes: this also guarantees a write that timed out mid-flush can
-        // never be re-driven into a duplicate send.
         if !this.is_alive() {
             return Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
@@ -346,7 +302,6 @@ impl AsyncWrite for Link {
                 this.kill();
             }
         } else if this.write_timeout.is_some() {
-            // Still pending: enforce the deadline.
             if let Poll::Ready(Err(e)) = this.check_write_timer(cx) {
                 this.kill();
                 return Poll::Ready(Err(e));
@@ -418,9 +373,6 @@ impl Inner {
     }
 }
 
-/// Accepted-side listener. `accept()` yields the negotiated [`Link`] plus the
-/// peer socket address; concurrency is bounded by
-/// [`LinkConfig::accept_concurrency`] (permit held until the link is dropped).
 pub struct Listener {
     inner: ListenerInner,
     cfg: Arc<LinkConfig>,
@@ -464,7 +416,6 @@ impl Listener {
         }
     }
 
-    /// Local bound address.
     pub fn local_addr(&self) -> anyhow::Result<std::net::SocketAddr> {
         let listener = match &self.inner {
             ListenerInner::Tcp { listener, .. } | ListenerInner::Ws { listener, .. } => listener,
@@ -472,14 +423,6 @@ impl Listener {
         listener.local_addr().context("listener local_addr")
     }
 
-    /// Accept the next link. WS/WSS listeners complete the (decoy-aware)
-    /// HTTP upgrade inside this call, bounded by
-    /// [`LinkConfig::handshake_timeout`]: a candidate that stalls (silent TCP
-    /// client, unfinished TLS handshake, incomplete upgrade) is closed when
-    /// the deadline hits. Each candidate consumes one accept-concurrency
-    /// permit; a request that needs the decoy reverse proxy is handed to its
-    /// own task holding that permit, so a slow backend exchange never blocks
-    /// the next handshake.
     pub async fn accept(&self) -> anyhow::Result<(Link, std::net::SocketAddr)> {
         let (listener, gate) = match &self.inner {
             ListenerInner::Tcp { listener, gate } | ListenerInner::Ws { listener, gate, .. } => {
@@ -507,10 +450,6 @@ impl Listener {
                 Ok((link, peer))
             }
             ListenerInner::Ws { tls, .. } => loop {
-                // One accept-concurrency permit per candidate: an accepted WS
-                // link holds it for its lifetime and a spawned decoy-proxy
-                // task holds one for the proxied exchange — both draw from the
-                // same bounded pool.
                 let permit = gate
                     .clone()
                     .acquire_owned()
@@ -527,8 +466,6 @@ impl Listener {
                         match with_handshake_deadline(self.cfg.handshake_timeout, handshake).await?
                         {
                             Some(tls_stream) => Box::new(tls_stream),
-                            // Deadline hit: the candidate is dropped (socket
-                            // closed) and its permit is released; try the next.
                             None => {
                                 tracing::debug!(peer = %peer, "TLS handshake deadline");
                                 continue;
@@ -544,20 +481,14 @@ impl Listener {
                 .await?;
                 match classified {
                     Some(crate::transport::ws::WsClassified::WebSocket(ws)) => {
-                        // The liveness state and this candidate's permit travel
-                        // with the link for its whole lifetime.
                         let (state, _) = Alive::new();
                         break Ok((Link::new_ws_with(ws, &self.cfg, state, Some(permit)), peer));
                     }
-                    // The decoy reverse proxy owns the connection from here:
-                    // its task runs under this candidate's permit.
                     Some(crate::transport::ws::WsClassified::Spawn(request)) => {
                         tokio::spawn(crate::transport::decoy_proxy::run_decoy_request(
                             *request, permit,
                         ));
                     }
-                    // Static decoy served or connection dropped: the permit is
-                    // released and the loop accepts the next candidate.
                     Some(crate::transport::ws::WsClassified::Handled) | None => {}
                 }
             },
@@ -565,9 +496,6 @@ impl Listener {
     }
 }
 
-/// Run a handshake future under the optional accepted-side deadline.
-/// `Ok(None)` means the deadline elapsed: the caller must close the candidate
-/// and move on (the connection is dropped together with the future).
 pub(crate) async fn with_handshake_deadline<F, T>(
     deadline: Option<Duration>,
     fut: F,
@@ -584,8 +512,6 @@ where
     }
 }
 
-/// Replay buffer used to hand an already-read HTTP request head to
-/// tungstenite's server handshake.
 pub(crate) struct PrefixedIo {
     pub prefix: BytesMut,
     pub io: Box<dyn AsyncReadWrite>,

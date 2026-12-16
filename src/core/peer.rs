@@ -1,5 +1,3 @@
-//! Peer identity: 32-byte CSPRNG [`PeerId`] plus the node [`Role`].
-
 use std::fmt;
 
 use getrandom::fill;
@@ -8,25 +6,18 @@ use serde::{Deserialize, Serialize};
 use crate::core::Error;
 use crate::core::Result;
 
-/// Length of a PeerId in bytes.
 pub const PEER_ID_LEN: usize = 32;
 
-/// Randomly generated node identity (32 bytes, CSPRNG).
-///
-/// PeerIds are per-process: every hub/edge start generates a fresh one. Stable
-/// re-attachment across restarts is handled by node labels, not by identity.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PeerId(#[serde(with = "serde_bytes")] [u8; PEER_ID_LEN]);
 
 impl PeerId {
-    /// Generate a fresh identity from the OS CSPRNG.
     pub fn generate() -> Result<Self> {
         let mut buf = [0u8; PEER_ID_LEN];
         fill(&mut buf).map_err(|e| Error::Auth(format!("csprng failure: {e}")))?;
         Ok(PeerId(buf))
     }
 
-    /// Build from raw bytes (must be exactly 32 bytes).
     pub fn from_bytes(bytes: [u8; PEER_ID_LEN]) -> Self {
         PeerId(bytes)
     }
@@ -35,7 +26,6 @@ impl PeerId {
         &self.0
     }
 
-    /// Lowercase hex representation used in CLI / JSONL output.
     pub fn hex(&self) -> String {
         let mut s = String::with_capacity(PEER_ID_LEN * 2);
         for b in self.0 {
@@ -44,7 +34,6 @@ impl PeerId {
         s
     }
 
-    /// Short form for logs: first 8 hex chars.
     pub fn short(&self) -> String {
         self.hex()[..8].to_string()
     }
@@ -106,9 +95,6 @@ fn hex_decode(s: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Node role. The hub is the root of the tree; every edge has exactly one
-/// rootward ("uplink") link, which terminates at the hub either directly or
-/// through a chain of edges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {

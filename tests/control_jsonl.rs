@@ -1,8 +1,3 @@
-//! Public-surface integration tests for the agent JSONL protocol.
-//!
-//! These exercise `xproxy::control` exactly as a runtime implementation would:
-//! a [`Backend`] is supplied and the frontends are driven with byte streams.
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -107,8 +102,6 @@ async fn jsonl_error_keeps_correlation_id_and_exit_code() {
 "#;
     let mut out = Vec::new();
     let code = run_jsonl(&exec, &input[..], &mut out).await;
-    // A long-lived JSONL session reports per-request failures in the result and
-    // exits 0 on clean EOF; only protocol/parse errors terminate the loop.
     assert_eq!(code, 0);
 
     let lines = parse_lines(&out);
@@ -133,7 +126,7 @@ async fn batch_stops_and_returns_failing_exit_code() {
     assert_eq!(code, 7);
     let text = String::from_utf8(out).unwrap();
     assert_eq!(
-        text.matches("peer-1").count(),
+        text.matches("edge-1").count(),
         1,
         "third command must not run"
     );

@@ -1,9 +1,3 @@
-//! Edge registry and JSONL events (design-v3 §5: `edge.online` etc.).
-//!
-//! Numbers are assigned on first sight and stay stable for an edge id's
-//! lifetime; labels arrive via the transport Hello and ride Sync entries;
-//! online state tracks the authoritative topology snapshot.
-
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -13,7 +7,6 @@ use crate::core::{Error, PeerId, Result};
 use crate::hub::state::HubRuntime;
 use crate::wire::session::PeerInfo;
 
-/// Registry row for one known edge (hub-side bookkeeping).
 #[derive(Clone, Debug)]
 pub struct NodeRecord {
     pub num: u32,
@@ -24,7 +17,6 @@ pub struct NodeRecord {
     pub first_seen: Instant,
 }
 
-/// Events surfaced to the JSONL control plane (design-v3 §5).
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "event", content = "data")]
 pub enum HubEvent {
@@ -61,15 +53,6 @@ impl HubEvent {
 }
 
 impl HubRuntime {
-    // --- node registry ------------------------------------------------------
-
-    /// Register/refresh a directly attached child and re-arm tunnels that
-    /// were waiting for its label (reconnect recovery).
-    ///
-    /// Transition-gated for dedupe: if the topology-driven sync already
-    /// announced and armed this node (deep nodes come alive that way; the
-    /// sync also runs for direct attaches before `ops.on_link_up`), the
-    /// direct path becomes a no-op so no duplicate events/rearms fire.
     pub async fn mark_online(&self, peer: PeerInfo) {
         let (rec, transitioned) = {
             let mut nodes = self.inner.nodes.lock().await;
@@ -98,9 +81,6 @@ impl HubRuntime {
             }
         };
         if !transitioned {
-            // The topology sync path already emitted the online transition
-            // and scheduled the rearm: a duplicate here would double-announce
-            // and could race the reservation.
             return;
         }
         tracing::info!(node = rec.num, peer = %rec.id, label = ?rec.label, "node online");
@@ -112,16 +92,6 @@ impl HubRuntime {
         self.rearm_tunnels(&rec).await;
     }
 
-    /// Mark pruned ids offline and flip their tunnels into recovery.
-    ///
-    /// Takes the `nodes` and `tunnels` locks strictly one at a time (never
-    /// nested). The hub-registry lock convention is **nodes before
-    /// tunnels** wherever both are needed (see `commit_rearm`); keeping
-    /// this path unnested preserves that convention.
-    ///
-    /// Transition-gated per id: records already offline (the topology sync
-    /// handled the prune first, or a duplicate direct prune) are skipped,
-    /// suppressing duplicate offline events and tunnel flips.
     pub async fn mark_offline(&self, pruned: &[PeerId]) {
         let downs: Vec<(u32, PeerId, Option<String>)> = {
             let mut nodes = self.inner.nodes.lock().await;
@@ -130,7 +100,7 @@ impl HubRuntime {
                 .filter_map(|id| {
                     nodes.get_mut(id).and_then(|rec| {
                         if !rec.online {
-                            return None; // already offline: no duplicate transition
+                            return None;
                         }
                         rec.online = false;
                         Some((rec.num, rec.id, rec.label.clone()))
@@ -161,19 +131,6 @@ impl HubRuntime {
         }
     }
 
-    /// Fold the authoritative snapshot into the registry as *transitions*.
-    ///
-    /// Deep nodes arrive and leave only through Sync (their link lives on an
-    /// intermediate edge), so this pass is the sole place that observes
-    /// them. Missing live nodes go through the real [`mark_offline`] path
-    /// (truthful events, `recovering` tunnels); new or returning nodes —
-    /// including PeerId-changing restarts — emit `edge.online` and schedule
-    /// a rearm for label-matching tunnels as **supervised async work**
-    /// (never awaited here: this runs inside the dispatch loop that must
-    /// stay free to process the rearm's own OpenAck). Dedupe: nodes that
-    /// are already online/offline produce no second transition; direct
-    /// link events converge on the same gating in `mark_online`/`
-    /// `mark_offline`.
     pub async fn sync_registry_from_topology(&self) {
         let Ok(snap) = self.inner.driver.topo().snapshot().await else {
             return;
@@ -213,29 +170,18 @@ impl HubRuntime {
                 }
             }
             came_online = online_hits;
-            // Records currently online that the snapshot dropped are handed
-            // to the real offline path; the flags themselves are flipped
-            // there so the dedupe in mark_offline stays the single point of
-            // truth (and second passes see already-offline records).
             went_offline = nodes
                 .values()
                 .filter(|rec| rec.id != own && rec.online)
                 .filter(|rec| !snap.entries.iter().any(|e| e.id == rec.id))
                 .map(|rec| rec.id)
                 .collect();
-        } // registry lock released
+        }
 
-        // Phase 2: offline transitions through the REAL path (events +
-        // tunnel recovery flips). No locks are held across this.
         if !went_offline.is_empty() {
             self.mark_offline(&went_offline).await;
         }
 
-        // Phase 3: online transitions — events, then the rearm as
-        // supervised async work with the existing reservation/dedupe and
-        // commit/rollback rules. Awaiting the rearm here would deadlock:
-        // this pass runs on the control dispatch loop that must drain the
-        // OpenAck the rearm itself produces.
         for rec in came_online {
             tracing::info!(node = rec.num, peer = %rec.id, label = ?rec.label, "node online");
             let _ = self.inner.events.send(HubEvent::NodeOnline {
@@ -254,7 +200,6 @@ impl HubRuntime {
             .send(HubEvent::Topology { epoch: snap.epoch });
     }
 
-    /// Resolve an operator selector: edge number, peer id hex, or label.
     pub async fn resolve_node_by_str(&self, selector: &str) -> Result<NodeRecord> {
         let nodes = self.inner.nodes.lock().await;
         let trimmed = selector.trim().to_string();
@@ -282,8 +227,6 @@ impl HubRuntime {
         Ok(rec.clone())
     }
 
-    /// Resolve the edge a tunnel is pinned to: label first (rebind after
-    /// restarts), then by number.
     pub(crate) async fn resolve_tunnel_node(
         &self,
         label: &Option<String>,
@@ -320,8 +263,6 @@ impl HubRuntime {
         }
     }
 
-    // --- operator context ---------------------------------------------------
-
     pub async fn set_current(&self, rec: Option<NodeRecord>) {
         *self.inner.current.lock().await = rec;
     }
@@ -330,7 +271,6 @@ impl HubRuntime {
         self.inner.current.lock().await.clone()
     }
 
-    /// `wait [count] [timeout]`: block until `count` nodes are online.
     pub async fn wait_nodes(&self, count: usize, timeout: Duration) -> Result<Vec<NodeRecord>> {
         let deadline = Instant::now() + timeout;
         let mut events = self.events();
@@ -352,7 +292,6 @@ impl HubRuntime {
         }
     }
 
-    /// Topology view for the control plane.
     pub async fn topology_view(&self) -> serde_json::Value {
         let snap = match self.inner.driver.topo().snapshot().await {
             Ok(s) => s,
@@ -379,6 +318,7 @@ impl HubRuntime {
             "label": "hub",
             "description": "",
             "direct": true,
+            "online": true,
             "role": "hub",
         })];
         for e in &snap.entries {
@@ -393,6 +333,7 @@ impl HubRuntime {
                 "label": rec.and_then(|r| r.label.clone()),
                 "description": rec.map(|r| r.note.clone()).unwrap_or_default(),
                 "direct": e.parent == Some(self.inner.driver.own_id()),
+                "online": rec.map(|r| r.online).unwrap_or(false),
                 "role": "edge",
             }));
         }
@@ -412,14 +353,6 @@ mod transition_tests {
     use crate::hub::tunnels::{TunnelDetail, TunnelInfo};
     use crate::wire::ctrl::{ControlMsg, Dest, Envelope, OpenAck, StreamKind};
 
-    /// Topology-driven transitions for DEEP nodes: they arrive and leave
-    /// only through authoritative Sync (no direct hub link ever fires),
-    /// so the fold must perform the offline→online and online→offline
-    /// work itself. A vanished node goes offline via the real
-    /// `mark_offline` path (truthful events + `recovering` tunnel); a
-    /// returning node — fresh PeerId, same stable label — is announced
-    /// and its label-matching tunnel is re-armed by supervised async work.
-    /// Repeated folds are idempotent (no duplicate transitions).
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
     async fn topology_sync_drives_deep_node_transitions_and_rearm() {
         let link = testkit::boot_with_executor("edge@deep").await;
@@ -427,8 +360,6 @@ mod transition_tests {
         let deep_id = link.record.id;
         let deep_label = link.record.label.clone().expect("labelled edge");
 
-        // Minimal executor for the rearm's Listen open (the same shape the
-        // tunnels tests use): ack + data stream, no flow needed.
         {
             let session = link.session.clone();
             let inc_rx = link.inc_rx;
@@ -460,7 +391,6 @@ mod transition_tests {
             });
         }
 
-        // A live remote-forward tunnel pinned to the deep label.
         let old_sid = SessId(0xE77E7);
         let t = TunnelInfo {
             id: "t9".into(),
@@ -480,9 +410,6 @@ mod transition_tests {
 
         let mut events = rt.events();
 
-        // The deep node vanishes from the authoritative table (the
-        // intermediate edge pruned it): pure topo state + the registry fold
-        // that observes it.
         rt.driver()
             .topo()
             .link_down(deep_id)
@@ -490,8 +417,6 @@ mod transition_tests {
             .expect("topo prune");
         rt.sync_registry_from_topology().await;
 
-        // Offline transition: record flipped, tunnel recovering, event
-        // emitted via the REAL offline path.
         let rec = rt
             .node_records()
             .await
@@ -518,7 +443,6 @@ mod transition_tests {
         );
         assert!(!row.rearming, "a vanish schedules no rearm");
 
-        // Idempotence: fold again, nothing re-emits.
         rt.sync_registry_from_topology().await;
         let mut reoffline = 0;
         while let Ok(ev) = events.try_recv() {
@@ -531,11 +455,6 @@ mod transition_tests {
             "no duplicate offline transition for an already-offline node"
         );
 
-        // The deep node RETURNS (fresh PeerId in the wild, simulated here
-        // by re-registering the same id — the fold logic keys off the
-        // online/offline state diff, which is exactly what changes on a
-        // restart): fold must announce it and the supervised rearm must
-        // rebind the tunnel with a fresh sid.
         rt.driver()
             .topo()
             .link_up_child(deep_id, Some(deep_label))

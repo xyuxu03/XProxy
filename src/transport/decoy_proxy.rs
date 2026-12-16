@@ -1,31 +1,3 @@
-//! Real HTTP reverse proxy for non-Upgrade requests on WS/WSS listeners
-//! (`--decoy-backend http://host:port`).
-//!
-//! Design rules:
-//!
-//! * the client request line (method, origin-form path+query) and body are
-//!   forwarded verbatim; framing toward the backend is re-declared, never
-//!   inherited from the client;
-//! * hop-by-hop headers are stripped on both legs (`Connection` and its named
-//!   tokens, `Upgrade`, `Keep-Alive`, `Proxy-Connection`, `Proxy-Authenticate`,
-//!   `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`); `Expect` is
-//!   dropped (the body is buffered and sent eagerly) and `Content-Length` is
-//!   re-added canonically;
-//! * ambiguous heads are rejected outright — duplicate `Content-Length`,
-//!   `Content-Length` plus `Transfer-Encoding`, obs-fold continuations,
-//!   whitespace before the header colon, non-token field names, non-printable
-//!   or absolute-form targets — so the listener cannot become a
-//!   request-smuggling relay;
-//! * request bodies are buffered under a 1 MiB cap (chunked request bodies
-//!   are decoded and re-declared as `Content-Length`); larger bodies answer
-//!   413;
-//! * response bodies are streamed with the framing the backend chose:
-//!   `Content-Length`, chunked (re-framed toward HTTP/1.1 clients, raw
-//!   EOF-delimited toward 1.0 clients) or EOF-delimited;
-//! * every wait is bounded; backend DNS/refused/malformed failures answer 502
-//!   and backend connect/head timeouts answer 504 — never a fake success — and
-//!   no XProxy-specific header is ever added to either leg.
-
 use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -37,30 +9,18 @@ use crate::transport::link::AsyncReadWrite;
 use crate::transport::tcp;
 use crate::transport::ws::DecoyRequest;
 
-/// Request body cap; larger bodies are refused with 413.
 const MAX_BODY: usize = 1024 * 1024;
-/// Cap on a request/response head per leg.
 pub(crate) const MAX_HEAD: usize = 16 * 1024;
-/// Cap on one chunk-size line (including extensions) while decoding chunked.
 const MAX_CHUNK_LINE: usize = 1024;
-/// Cap on total trailer bytes after a chunked body.
 const MAX_TRAILERS: usize = 16 * 1024;
-/// Streaming chunk size for the body pumps.
 const PUMP_CHUNK: usize = 16 * 1024;
-/// How many interim (1xx) response heads are tolerated before giving up.
 const MAX_INTERIM_RESPONSES: usize = 5;
 
-/// Bounded waits for one decoy exchange. Runtime values derive from the
-/// listener's `LinkConfig`; tests shrink them to keep failures fast.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DecoyTimeouts {
-    /// Backend TCP connect budget (`LinkConfig::connect_timeout` at runtime).
     pub(crate) backend_connect: Option<Duration>,
-    /// Deadline for the backend response head.
     pub(crate) backend_head: Duration,
-    /// Per-read deadline while streaming bodies in either direction.
     pub(crate) body_idle: Duration,
-    /// Per-write deadline toward the client.
     pub(crate) client_write: Duration,
 }
 
@@ -75,27 +35,17 @@ impl DecoyTimeouts {
     }
 }
 
-/// Terminal outcomes of a decoy exchange.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProxyError {
-    /// Malformed request head; smuggling-shaped input gets a real 400.
     BadRequest,
-    /// Request body over the configured cap; answered with 413.
     PayloadTooLarge,
-    /// An `Expect` header the proxy will not satisfy; answered with 417
-    /// before any body is read or the backend is contacted.
     ExpectationFailed,
-    /// Backend unreachable (DNS, refused, reset) or malformed response head.
     BadGateway,
-    /// Backend connect or response-head deadline elapsed.
     GatewayTimeout,
-    /// A peer vanished mid-exchange; nothing useful can be said anymore.
     Closed,
 }
 
 impl ProxyError {
-    /// The synthesized client response for recoverable failures; `None` means
-    /// close silently (the peer is gone or already has the real answer).
     fn response(self) -> Option<(u16, &'static str, &'static str)> {
         match self {
             Self::BadRequest => Some((400, "Bad Request", "Bad Request\n")),
@@ -108,18 +58,10 @@ impl ProxyError {
     }
 }
 
-/// Serve one decoy request while holding the accept-concurrency permit that
-/// bounded its accepting handshake: live WS links and decoy exchanges draw
-/// from the same bounded pool, so decoy traffic can never outgrow
-/// `LinkConfig::accept_concurrency`.
 pub(crate) async fn run_decoy_request(req: DecoyRequest, _permit: OwnedSemaphorePermit) {
-    // Decoy traffic stays debug-only: no listener-path log noise, no fingerprint.
     tracing::debug!(peer = %req.peer, "decoy reverse proxy request");
     let mut io = req.io;
     let timeouts = req.timeouts;
-    // Once the final response head reached the client, a later failure may
-    // only close the connection — never append a second (synthesized)
-    // response. Interim 1xx responses do not count as "started".
     let mut response_started = false;
     let result = decoy_exchange(
         &mut io,
@@ -141,8 +83,6 @@ pub(crate) async fn run_decoy_request(req: DecoyRequest, _permit: OwnedSemaphore
     let _ = io.shutdown().await;
 }
 
-/// Proxy one request/response exchange end to end. `response_started` flips
-/// to `true` once the final response head has been written to the client.
 async fn decoy_exchange(
     client: &mut Box<dyn AsyncReadWrite>,
     head: &[u8],
@@ -153,13 +93,10 @@ async fn decoy_exchange(
     response_started: &mut bool,
 ) -> Result<(), ProxyError> {
     let Some(backend) = &decoy.backend else {
-        return Ok(()); // unreachable: Spawn is only produced with a backend
+        return Ok(());
     };
 
     let parsed = parse_request_head(head)?;
-    // Standard `Expect: 100-continue`: release the client to send its body
-    // before anything is read or dialed. Other Expect values answer 417 here
-    // (in parse) instead of stalling into a timeout.
     if parsed.expect_continue && !matches!(parsed.body, ReqBody::None) {
         write_all_bounded(client, b"HTTP/1.1 100 Continue\r\n\r\n", t.client_write).await?;
     }
@@ -183,18 +120,13 @@ async fn decoy_exchange(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// request head
-
 #[derive(Debug)]
 pub(crate) struct ReqHead {
     pub(crate) method: String,
-    /// Original origin-form target (path + query), forwarded verbatim.
     pub(crate) target: String,
     pub(crate) version_11: bool,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: ReqBody,
-    /// The request carried exactly one `Expect: 100-continue`.
     pub(crate) expect_continue: bool,
 }
 
@@ -205,7 +137,6 @@ pub(crate) enum ReqBody {
     Chunked,
 }
 
-/// Body framing shared by both legs, produced by [`scan_framing`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Framing {
     None,
@@ -213,26 +144,15 @@ enum Framing {
     Chunked,
 }
 
-/// Ambiguities that make a message unfit for forwarding. Both legs reject all
-/// of them: a proxy must never guess what a sender meant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FramingViolation {
-    /// More than one `Content-Length` (even with equal values).
     DuplicateContentLength,
-    /// `Content-Length` together with any `Transfer-Encoding`.
     ConflictingLengthAndTransfer,
-    /// More than one `Transfer-Encoding` header.
     MultipleTransferEncoding,
-    /// A `Transfer-Encoding` whose complete value is not `chunked`.
     TransferEncodingNotChunked,
-    /// `Content-Length` is not a plain digit string.
     MalformedContentLength,
 }
 
-/// Strict framing-header scan shared by the request and response legs:
-/// at most one `Content-Length` (digits only), at most one
-/// `Transfer-Encoding` whose complete value is exactly `chunked`
-/// (surrounding OWS and case tolerated), and never both.
 fn scan_framing(headers: &[(String, String)]) -> Result<Framing, FramingViolation> {
     let mut content_length: Option<u64> = None;
     let mut cl_count = 0usize;
@@ -275,8 +195,6 @@ fn scan_framing(headers: &[(String, String)]) -> Result<Framing, FramingViolatio
     })
 }
 
-/// Strict request-head parse for the proxy leg. Every rejection here closes
-/// the request with 400 before the backend is ever contacted.
 pub(crate) fn parse_request_head(head: &[u8]) -> Result<ReqHead, ProxyError> {
     let text = std::str::from_utf8(head).map_err(|_| ProxyError::BadRequest)?;
     let mut lines = text.split("\r\n");
@@ -289,8 +207,6 @@ pub(crate) fn parse_request_head(head: &[u8]) -> Result<ReqHead, ProxyError> {
     if !is_token(method) {
         return Err(ProxyError::BadRequest);
     }
-    // Origin-form, printable, space-free (a space would have split the line),
-    // no fragment: anything else is not a request a reverse proxy forwards.
     if !target.starts_with('/')
         || target.len() > 8 * 1024
         || target.contains('#')
@@ -304,9 +220,6 @@ pub(crate) fn parse_request_head(head: &[u8]) -> Result<ReqHead, ProxyError> {
     }
     let headers = parse_header_lines(lines).ok_or(ProxyError::BadRequest)?;
 
-    // Host rules: exactly one Host per message (any version), non-empty;
-    // HTTP/1.1 additionally requires one. The backend request is always
-    // HTTP/1.1, so a missing Host is supplied from the configured authority.
     let mut host_count = 0usize;
     let mut host_value = String::new();
     let mut expect_count = 0usize;
@@ -333,8 +246,6 @@ pub(crate) fn parse_request_head(head: &[u8]) -> Result<ReqHead, ProxyError> {
         return Err(ProxyError::ExpectationFailed);
     }
 
-    // Framing: exactly one Content-Length or exactly chunked TE, never both.
-    // HTTP/1.0 requests may not use Transfer-Encoding at all.
     let framing = scan_framing(&headers).map_err(|_| ProxyError::BadRequest)?;
     if !version_11 && matches!(framing, Framing::Chunked) {
         return Err(ProxyError::BadRequest);
@@ -356,16 +267,14 @@ pub(crate) fn parse_request_head(head: &[u8]) -> Result<ReqHead, ProxyError> {
     })
 }
 
-/// Shared strict header-line parser: `None` on obs-fold, whitespace before the
-/// colon, non-token names or control characters in values.
 fn parse_header_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Option<Vec<(String, String)>> {
     let mut headers = Vec::new();
     for line in lines {
         if line.is_empty() {
-            break; // end of the head block
+            break;
         }
         if line.starts_with(' ') || line.starts_with('\t') {
-            return None; // obs-fold continuation
+            return None;
         }
         let (name, value) = line.split_once(':')?;
         if name.is_empty()
@@ -376,9 +285,8 @@ fn parse_header_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Option<Vec<(S
             return None;
         }
         if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
-            return None; // control characters cannot appear in a field value
+            return None;
         }
-        // Original spelling is kept; matching happens case-insensitively.
         headers.push((name.to_string(), value.trim().to_string()));
     }
     Some(headers)
@@ -392,11 +300,6 @@ fn is_token(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(is_tchar_byte)
 }
 
-// ---------------------------------------------------------------------------
-// hop-by-hop filtering
-
-/// Header names that die at a proxy hop (RFC 9110 §7.6.1 plus the classic
-/// proxy set). `name` must already be lowercase.
 pub(crate) fn is_hop_by_hop(name: &str) -> bool {
     matches!(
         name,
@@ -412,7 +315,6 @@ pub(crate) fn is_hop_by_hop(name: &str) -> bool {
     )
 }
 
-/// Field names named inside `Connection:` die with it.
 fn connection_named_tokens(headers: &[(String, String)]) -> Vec<String> {
     headers
         .iter()
@@ -423,8 +325,6 @@ fn connection_named_tokens(headers: &[(String, String)]) -> Vec<String> {
         .collect()
 }
 
-/// Headers that may cross one proxy hop. Original name spelling is preserved:
-/// the answer must stay byte-faithful to the origin, not normalized.
 pub(crate) fn forwardable_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
     let named = connection_named_tokens(headers);
     headers
@@ -437,12 +337,6 @@ pub(crate) fn forwardable_headers(headers: &[(String, String)]) -> Vec<(String, 
         .collect()
 }
 
-// ---------------------------------------------------------------------------
-// request body
-
-/// Buffer the full request body (bounded): `Content-Length` bodies are read
-/// exactly; chunked bodies are decoded so the backend leg can be re-declared
-/// with a plain `Content-Length` (chunk framing is never relayed raw).
 async fn collect_request_body(
     client: &mut Box<dyn AsyncReadWrite>,
     remainder: Bytes,
@@ -465,9 +359,6 @@ async fn collect_request_body(
     }
 }
 
-/// Decode a chunked stream into `out`, bounded by `MAX_BODY`. The cap check
-/// is overflow-free: `size` can be `u64::MAX` from a hostile size line and
-/// must never reach an allocation.
 async fn decode_chunked_into(
     pending: &mut BytesMut,
     io: &mut Box<dyn AsyncReadWrite>,
@@ -481,8 +372,6 @@ async fn decode_chunked_into(
             consume_trailers(pending, io, idle).await?;
             return Ok(());
         }
-        // Invariant: out.len() <= MAX_BODY, so this subtraction cannot
-        // underflow and the comparison cannot overflow.
         let remaining = (MAX_BODY - out.len()) as u64;
         if size > remaining {
             return Err(ProxyError::PayloadTooLarge);
@@ -497,7 +386,6 @@ async fn decode_chunked_into(
     }
 }
 
-/// Chunk size line: hex digits, optional `;extensions` ignored.
 pub(crate) fn parse_chunk_size(line: &[u8]) -> Option<u64> {
     let end = line.iter().position(|&b| b == b';').unwrap_or(line.len());
     let text = std::str::from_utf8(&line[..end]).ok()?.trim();
@@ -507,7 +395,6 @@ pub(crate) fn parse_chunk_size(line: &[u8]) -> Option<u64> {
     u64::from_str_radix(text, 16).ok()
 }
 
-/// Consume and discard trailer lines after the terminating chunk.
 async fn consume_trailers(
     pending: &mut BytesMut,
     io: &mut Box<dyn AsyncReadWrite>,
@@ -526,9 +413,6 @@ async fn consume_trailers(
     }
 }
 
-// ---------------------------------------------------------------------------
-// backend leg
-
 async fn connect_backend(
     backend: &DecoyBackend,
     cfg: &LinkConfig,
@@ -545,8 +429,6 @@ async fn connect_backend(
     match result {
         Ok(stream) => Ok(Box::new(stream)),
         Err(error) => {
-            // Our own dial timeouts read "connect {addr} timed out after …";
-            // every other failure (DNS, refused, reset) is a bad gateway.
             if error.to_string().contains("timed out") {
                 Err(ProxyError::GatewayTimeout)
             } else {
@@ -556,8 +438,6 @@ async fn connect_backend(
     }
 }
 
-/// Authority for the `Host` header generated when the client sent none
-/// (HTTP/1.0): `host` without the default port, bracketed IPv6 otherwise.
 pub(crate) fn backend_authority(backend: &DecoyBackend) -> String {
     let host = if backend.host.contains(':') {
         format!("[{}]", backend.host)
@@ -571,10 +451,6 @@ pub(crate) fn backend_authority(backend: &DecoyBackend) -> String {
     }
 }
 
-/// Rebuild the backend request: original method/target, filtered headers,
-/// canonical framing, `Connection: close`. A client Host passes through; a
-/// request without one (only possible for HTTP/1.0) gets the configured
-/// authority so the unified HTTP/1.1 backend request is RFC-compliant.
 pub(crate) fn build_backend_request(
     req: &ReqHead,
     body_len: usize,
@@ -591,7 +467,7 @@ pub(crate) fn build_backend_request(
     }
     for (name, value) in forwardable_headers(&req.headers) {
         if name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("expect") {
-            continue; // re-declared below / the body is sent eagerly
+            continue;
         }
         out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
@@ -605,7 +481,6 @@ pub(crate) fn build_backend_request(
 
 #[derive(Debug)]
 pub(crate) struct RespHead {
-    /// Verbatim status line (version, code, reason as the backend wrote it).
     pub(crate) status_line: String,
     pub(crate) status: u16,
     pub(crate) headers: Vec<(String, String)>,
@@ -619,9 +494,6 @@ pub(crate) enum RespBody {
     Eof,
 }
 
-/// Read the backend response head, skipping interim (1xx) responses. Returns
-/// the parsed head plus any body bytes already read with it (they must feed
-/// the body stream, never be dropped).
 async fn read_response_head(
     backend: &mut Box<dyn AsyncReadWrite>,
     t: DecoyTimeouts,
@@ -633,7 +505,6 @@ async fn read_response_head(
         leftover = rest;
         let resp = parse_response_head(&head)?;
         if resp.status == 101 {
-            // We never ask the backend to upgrade; a 101 here is nonsense.
             return Err(ProxyError::BadGateway);
         }
         if resp.status < 200 {
@@ -641,16 +512,12 @@ async fn read_response_head(
             if interim > MAX_INTERIM_RESPONSES {
                 return Err(ProxyError::BadGateway);
             }
-            continue; // interim head without a body; the real head follows
+            continue;
         }
         return Ok((resp, leftover));
     }
 }
 
-/// Read one head block (through its terminating CRLFCRLF), bounded. Returns
-/// the head bytes and whatever followed them in the same reads. The cap is
-/// re-checked once the terminator is found: the pre-read `buf.len()` guard
-/// alone allows one extra read chunk past the limit.
 async fn read_head_block(
     io: &mut Box<dyn AsyncReadWrite>,
     mut buf: BytesMut,
@@ -670,13 +537,12 @@ async fn read_head_block(
         }
         match tokio::time::timeout(timeout, io.read(&mut chunk)).await {
             Ok(Ok(n)) if n > 0 => buf.extend_from_slice(&chunk[..n]),
-            Ok(Ok(_)) | Ok(Err(_)) => return Err(ProxyError::BadGateway), // closed
-            Err(_) => return Err(ProxyError::GatewayTimeout),             // deadline
+            Ok(Ok(_)) | Ok(Err(_)) => return Err(ProxyError::BadGateway),
+            Err(_) => return Err(ProxyError::GatewayTimeout),
         }
     }
 }
 
-/// Strict backend head parse; a backend that speaks ambiguous HTTP gets 502.
 pub(crate) fn parse_response_head(head: &[u8]) -> Result<RespHead, ProxyError> {
     let text = std::str::from_utf8(head).map_err(|_| ProxyError::BadGateway)?;
     let mut lines = text.split("\r\n");
@@ -694,16 +560,12 @@ pub(crate) fn parse_response_head(head: &[u8]) -> Result<RespHead, ProxyError> {
     let headers = parse_header_lines(lines).ok_or(ProxyError::BadGateway)?;
 
     let framing = scan_framing(&headers).map_err(|_| ProxyError::BadGateway)?;
-    // Chunked is an HTTP/1.1 coding: an HTTP/1.0 backend response may not
-    // declare it at all.
     if !version.eq_ignore_ascii_case("http/1.1") && matches!(framing, Framing::Chunked) {
         return Err(ProxyError::BadGateway);
     }
     let body = match framing {
         Framing::Chunked => RespBody::Chunked,
         Framing::Length(len) => RespBody::Length(len),
-        // No length and no chunked coding: the body runs to EOF (the request
-        // declared `Connection: close`, so the backend terminates it).
         Framing::None => RespBody::Eof,
     };
     Ok(RespHead {
@@ -714,18 +576,11 @@ pub(crate) fn parse_response_head(head: &[u8]) -> Result<RespHead, ProxyError> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// client leg
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClientFraming {
-    /// No body at all (HEAD, 204, 304); backend headers pass through as-is.
     None,
-    /// Exactly `n` bytes, declared with `Content-Length`.
     Length(u64),
-    /// Chunked re-framing toward an HTTP/1.1 client.
     Chunked,
-    /// Body until the backend closes; declared by our `Connection: close`.
     Eof,
 }
 
@@ -735,22 +590,18 @@ fn client_framing(resp: &RespHead, client_11: bool, body_expected: bool) -> Clie
     }
     match resp.body {
         RespBody::Length(n) => ClientFraming::Length(n),
-        // An HTTP/1.0 client cannot be sent chunked framing: fall back to
-        // EOF-delimited streaming (declared by Connection: close).
         RespBody::Chunked if client_11 => ClientFraming::Chunked,
         RespBody::Chunked | RespBody::Eof => ClientFraming::Eof,
     }
 }
 
-/// Rebuild the response head for the client: backend status line verbatim,
-/// filtered headers, framing re-declared by us, `Connection: close`.
 fn build_client_response_head(resp: &RespHead, framing: ClientFraming) -> Bytes {
     let mut out = BytesMut::new();
     out.extend_from_slice(resp.status_line.as_bytes());
     out.extend_from_slice(b"\r\n");
     for (name, value) in forwardable_headers(&resp.headers) {
         if name.eq_ignore_ascii_case("content-length") && !matches!(framing, ClientFraming::None) {
-            continue; // re-declared below
+            continue;
         }
         out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
@@ -760,18 +611,13 @@ fn build_client_response_head(resp: &RespHead, framing: ClientFraming) -> Bytes 
             out.extend_from_slice(format!("Content-Length: {n}\r\n").as_bytes())
         }
         ClientFraming::Chunked => out.extend_from_slice(b"Transfer-Encoding: chunked\r\n"),
-        ClientFraming::Eof => {} // declared by Connection: close below
+        ClientFraming::Eof => {}
     }
     out.extend_from_slice(b"Connection: close\r\n");
     out.extend_from_slice(b"\r\n");
     out.freeze()
 }
 
-/// Stream the response body to the client. Reading is driven by the
-/// backend's declared framing (`resp_body`), writing by the client framing we
-/// declared in the head — the two are independent (e.g. a chunked backend
-/// body is decoded and streamed raw to an HTTP/1.0 client). `pending` carries
-/// body bytes that arrived together with the head.
 async fn stream_response_body(
     backend: &mut Box<dyn AsyncReadWrite>,
     client: &mut Box<dyn AsyncReadWrite>,
@@ -780,13 +626,10 @@ async fn stream_response_body(
     mut pending: BytesMut,
     t: DecoyTimeouts,
 ) -> Result<(), ProxyError> {
-    // No body was declared for the client (HEAD, 204, 304): read nothing.
     if matches!(framing, ClientFraming::None) {
         return Ok(());
     }
     match resp_body {
-        // Fixed length: copy exactly n bytes; the client head declared the
-        // same Content-Length, so the framing on the write side is identity.
         RespBody::Length(total) => {
             let mut remaining = total;
             while remaining > 0 {
@@ -798,25 +641,20 @@ async fn stream_response_body(
                 )
                 .await?;
                 if piece.is_empty() {
-                    return Err(ProxyError::Closed); // backend died mid-body
+                    return Err(ProxyError::Closed);
                 }
                 write_all_bounded(client, &piece, t.client_write).await?;
                 remaining -= piece.len() as u64;
             }
             Ok(())
         }
-        // EOF-delimited backend body: stream raw until the backend closes
-        // (the client head declared Connection: close).
         RespBody::Eof => loop {
             let piece = next_piece(&mut pending, backend, PUMP_CHUNK, t.body_idle).await?;
             if piece.is_empty() {
-                return Ok(()); // backend closed: the EOF-delimited body is done
+                return Ok(());
             }
             write_all_bounded(client, &piece, t.client_write).await?;
         },
-        // Chunked backend body: decode the chunk stream. An HTTP/1.1 client
-        // gets it re-framed as chunked; an HTTP/1.0 client gets the bare
-        // payload with EOF framing. Raw chunk bytes are never relayed.
         RespBody::Chunked => loop {
             let line = read_line(&mut pending, backend, MAX_CHUNK_LINE, t.body_idle).await?;
             let size = parse_chunk_size(&line).ok_or(ProxyError::BadGateway)?;
@@ -843,7 +681,6 @@ async fn stream_response_body(
     }
 }
 
-/// Stream exactly `want` bytes from the backend to the client.
 async fn pump_exact(
     pending: &mut BytesMut,
     backend: &mut Box<dyn AsyncReadWrite>,
@@ -868,8 +705,6 @@ async fn pump_exact(
     Ok(())
 }
 
-/// Next body bytes from `pending` or the socket, at most `max` of them.
-/// Empty means clean EOF.
 async fn next_piece(
     pending: &mut BytesMut,
     io: &mut Box<dyn AsyncReadWrite>,
@@ -886,10 +721,6 @@ async fn next_piece(
     Ok(Bytes::from(chunk))
 }
 
-// ---------------------------------------------------------------------------
-// shared primitives
-
-/// One read under a deadline; any error, EOF-of-call or timeout is `Closed`.
 async fn read_bounded(
     io: &mut Box<dyn AsyncReadWrite>,
     buf: &mut [u8],
@@ -901,7 +732,6 @@ async fn read_bounded(
     }
 }
 
-/// Fill `out` exactly, draining `pending` first.
 async fn read_exact_buffered(
     pending: &mut BytesMut,
     io: &mut Box<dyn AsyncReadWrite>,
@@ -936,8 +766,6 @@ async fn read_exact_small(
     Ok(Bytes::from(buf))
 }
 
-/// Read one CRLF-terminated line (the CRLF is consumed, not returned);
-/// over-long lines are malformed.
 async fn read_line(
     pending: &mut BytesMut,
     io: &mut Box<dyn AsyncReadWrite>,
@@ -948,7 +776,7 @@ async fn read_line(
     loop {
         if let Some(pos) = find_subsequence(pending, b"\r\n") {
             line.extend_from_slice(&pending.split_to(pos));
-            pending.advance(2); // the CRLF itself
+            pending.advance(2);
             if line.len() > cap {
                 return Err(ProxyError::BadRequest);
             }
@@ -977,8 +805,6 @@ async fn write_all_bounded(
     }
 }
 
-/// Minimal, generic HTTP response for proxy-generated failures. No Server or
-/// product header is added: the answer must not fingerprint the tool.
 async fn write_simple_response(
     io: &mut Box<dyn AsyncReadWrite>,
     status: u16,

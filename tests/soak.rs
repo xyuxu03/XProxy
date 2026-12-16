@@ -1,11 +1,3 @@
-//! Resource soak for the real two-hop binary topology.
-//!
-//! This intentionally runs for roughly 90 seconds so several 30-second
-//! housekeeping ticks are crossed. It uses real `xproxy` hub/edge binaries and
-//! real curl requests through the SOCKS listener.
-//!
-//! Linux-only by nature: the FD/RSS sampling reads `/proc`.
-
 #![cfg(target_os = "linux")]
 
 mod common;
@@ -33,8 +25,6 @@ const SEQUENTIAL_REQUESTS: usize = 20;
 const CONCURRENT_BATCH: usize = 16;
 const CONCURRENT_ROUNDS: usize = 2;
 const FD_ALLOWANCE: u64 = 16;
-// Allocator/runtime noise is tolerated, but sustained growth is not. A 64 MiB
-// increase after warmup, or any process above 512 MiB RSS, fails the soak.
 const RSS_GROWTH_KIB: u64 = 64 * 1024;
 const RSS_CEILING_KIB: u64 = 512 * 1024;
 const LARGE_BODY_LEN: usize = 8 * 1024 * 1024;
@@ -414,7 +404,6 @@ async fn two_hop_resource_soak_stays_bounded() {
 
         let small_url = format!("http://127.0.0.1:{target_port}/");
         let large_url = format!("http://127.0.0.1:{target_port}/large");
-        // Warm up both data paths before taking the baseline.
         if socks_curl(&socks_addr, &small_url).await? != expected_body {
             return Err("warmup SOCKS body mismatch".into());
         }
@@ -425,8 +414,6 @@ async fn two_hop_resource_soak_stays_bounded() {
         let start = sample("start", hub_pid, edge1_pid, edge2_pid)?;
         let start_at = Instant::now();
 
-        // One continuous large transfer runs while small data/control work
-        // continues; curl's rate limit keeps it alive across many samples.
         let large_socks = socks_addr.clone();
         let large_url_owned = large_url.clone();
         let large_task = tokio::spawn(async move {

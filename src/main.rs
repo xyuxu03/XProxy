@@ -1,32 +1,73 @@
-//! XProxy v3 single binary entry point.
-//!
-//! Subcommands map one-to-one onto the frozen runtime configs:
-//!
-//! ```text
-//! xproxy hub  [--listen host:port | --connect host:port] --passwd string [control flags]
-//! xproxy edge (--listen host:port | --connect host:port) --passwd string
-//! xproxy ctl port-reuse start|stop --rhost host --rport port [--lport port] [--json]
-//! xproxy version
-//! ```
-//!
-//! Exit codes are defined in `docs/design-v3.md` §5 and implemented by
-//! [`xproxy::control::ErrorCode`].
-
 use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use clap::builder::styling::{AnsiColor, Color, Effects, Style, Styles};
 use clap::{Args as ClapArgs, Parser, Subcommand};
 
 use xproxy::control::ControlOptions;
 use xproxy::edge::EdgeConfig;
 use xproxy::hub::HubConfig;
 
+const ACCENT: Color = Color::Ansi(AnsiColor::BrightCyan);
+const MUTED: Color = Color::Ansi(AnsiColor::BrightBlack);
+const ERROR_RED: Color = Color::Ansi(AnsiColor::Red);
+
+const CLI_STYLES: Styles = Styles::styled()
+    .header(Style::new().effects(Effects::BOLD))
+    .usage(ACCENT.on_default().effects(Effects::BOLD))
+    .literal(ACCENT.on_default().effects(Effects::BOLD))
+    .placeholder(MUTED.on_default())
+    .valid(ACCENT.on_default())
+    .invalid(ERROR_RED.on_default())
+    .error(ERROR_RED.on_default().effects(Effects::BOLD));
+
+const ROOT_HELP_TEMPLATE: &str = concat!(
+    "  \x1b[1;96mXProxy\x1b[0m \x1b[90m{version}\x1b[0m · tree-shaped multi-hop proxy · by Xyuxu\n\n",
+    "  {usage-heading} {usage}\n\n",
+    "  \x1b[1mCommands:\x1b[0m\n",
+    "    \x1b[1;96mhub\x1b[0m\n",
+    "    \x1b[1;96medge\x1b[0m\n",
+    "    \x1b[1;96mctl\x1b[0m\n",
+    "    \x1b[1;96mversion\x1b[0m\n\n",
+    "  \x1b[1mOptions:\x1b[0m\n",
+    "    \x1b[1;96m-h\x1b[0m, \x1b[1;96m--help\x1b[0m\n",
+    "    \x1b[1;96m-V\x1b[0m, \x1b[1;96m--version\x1b[0m\n\n",
+    "  \x1b[1mQuick start:\x1b[0m\n",
+    "    xproxy hub  --listen 0.0.0.0:9999 --passwd ChangeMe\n",
+    "    xproxy edge --connect 10.0.0.5:9999 --passwd ChangeMe\n",
+    "    xproxy hub  --listen 0.0.0.0:9999 --passwd ChangeMe --wait 1 --edge 1 --socks 1080 --stay",
+);
+
+const HUB_AFTER_HELP: &str = "\
+Examples:
+  # start a hub with an interactive control shell
+  xproxy hub --listen 0.0.0.0:9999 --passwd ChangeMe
+
+  # wait for an edge and expose SOCKS5 locally
+  xproxy hub --listen 0.0.0.0:9999 --passwd ChangeMe --wait 1 --edge 1 --socks 1080 --stay
+
+  # run a batch script
+  xproxy hub --connect 10.0.0.5:9999 --passwd ChangeMe --script ops.txt";
+
+const EDGE_AFTER_HELP: &str = "\
+Examples:
+  # accept hub connections
+  xproxy edge --listen 0.0.0.0:9999 --passwd ChangeMe
+
+  # connect to an upstream edge or hub
+  xproxy edge --connect 10.0.0.5:9999 --passwd ChangeMe";
+
 #[derive(Parser)]
 #[command(
     name = "xproxy",
+    bin_name = "xproxy",
     version = xproxy::VERSION,
-    about = "Tree-shaped multi-hop proxy for authorized penetration testing",
+    long_version = xproxy::CLI_LONG_VERSION,
+    author = xproxy::AUTHOR,
+    about = xproxy::TAGLINE,
+    help_template = ROOT_HELP_TEMPLATE,
+    styles = CLI_STYLES,
     disable_help_subcommand = true
 )]
 struct Cli {
@@ -36,161 +77,138 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Start the hub and its control shell.
+    #[command(after_help = HUB_AFTER_HELP)]
     Hub(HubArgs),
-    /// Start an edge.
+    #[command(after_help = EDGE_AFTER_HELP)]
     Edge(EdgeArgs),
-    /// Utility commands (port-reuse).
     Ctl(xproxy::ctl::Args),
-    /// Print version information.
     Version,
 }
 
 #[derive(ClapArgs, Debug)]
 struct HubArgs {
-    /// Listen for edge connections, e.g. 0.0.0.0:9999.
-    #[arg(long, value_name = "host:port", conflicts_with = "connect")]
+    #[arg(
+        long,
+        value_name = "host:port",
+        conflicts_with = "connect",
+        help_heading = "Connection"
+    )]
     listen: Option<String>,
-    /// Connect to an edge listener, e.g. 10.0.0.5:9999.
-    #[arg(long, value_name = "host:port")]
+    #[arg(long, value_name = "host:port", help_heading = "Connection")]
     connect: Option<String>,
-    /// Outbound proxy URL for --connect dials:
-    /// http://, https://, socks5:// or socks5h:// (userinfo optional).
-    #[arg(long, value_name = "URL")]
+    #[arg(long, value_name = "URL", help_heading = "Connection")]
     proxy: Option<String>,
-    /// Shared password for per-hop Noise authentication.
-    #[arg(long, value_name = "password")]
+    #[arg(long, value_name = "password", help_heading = "Authentication")]
     passwd: Option<String>,
-    /// Execute command(s) and exit; separate with ';' or newlines.
     #[arg(
         short = 'c',
         long = "command",
         value_name = "commands",
-        conflicts_with = "script"
+        conflicts_with = "script",
+        help_heading = "Control shell"
     )]
     command: Option<String>,
-    /// Read batch commands from a file.
-    #[arg(long, value_name = "file")]
+    #[arg(long, value_name = "file", help_heading = "Control shell")]
     script: Option<PathBuf>,
-    /// Emit machine-readable JSONL on stdout; human output goes to stderr.
-    #[arg(long)]
+    #[arg(long, help_heading = "Control shell")]
     json: bool,
-    /// Keep listeners open after a batch finishes.
-    #[arg(long)]
+    #[arg(long, help_heading = "Control shell")]
     stay: bool,
-    /// Do not print the interactive banner.
-    #[arg(long = "no-banner")]
+    #[arg(long = "no-banner", help_heading = "Control shell")]
     no_banner: bool,
-    /// Wait until at least N edges are connected (shorthand for `wait N`).
-    #[arg(long, value_name = "N")]
+    #[arg(long, value_name = "N", help_heading = "Control shell")]
     wait: Option<usize>,
-    /// Timeout for --wait, e.g. 30s (minimum 1s).
-    #[arg(long = "wait-timeout", value_name = "DURATION", default_value = "30s", value_parser = parse_duration)]
+    #[arg(long = "wait-timeout", value_name = "DURATION", default_value = "30s", value_parser = parse_duration, help_heading = "Control shell")]
     wait_timeout: Duration,
-    /// Select an edge by id, number or label (shorthand for `enter`).
-    #[arg(long = "edge", value_name = "id|number|label")]
+    #[arg(
+        long = "edge",
+        value_name = "id|number|label",
+        help_heading = "Control shell"
+    )]
     node: Option<String>,
-    /// Start SOCKS5 on this port for --edge (shorthand for `proxy socks`).
-    #[arg(long, value_name = "port", value_parser = clap::value_parser!(u16).range(1..))]
+    #[arg(long, value_name = "port", value_parser = clap::value_parser!(u16).range(1..), help_heading = "Control shell")]
     socks: Option<u16>,
-    /// Forward a hub listener to rhost:rport (shorthand `forward local`).
-    #[arg(long = "forward-local", value_name = "rhost:rport:lport")]
+    #[arg(
+        long = "forward-local",
+        value_name = "rhost:rport:lport",
+        help_heading = "Control shell"
+    )]
     forward_local: Vec<String>,
-    /// Forward an edge listener to lhost:lport (shorthand `forward remote`).
-    #[arg(long = "forward-remote", value_name = "lhost:lport:rport")]
+    #[arg(
+        long = "forward-remote",
+        value_name = "lhost:lport:rport",
+        help_heading = "Control shell"
+    )]
     forward_remote: Vec<String>,
-    /// Link transport: `tcp` (default), `ws`, or `wss`.
-    #[arg(long, value_name = "tcp|ws|wss", default_value = "tcp")]
+    #[arg(
+        long,
+        value_name = "tcp|ws|wss",
+        default_value = "tcp",
+        help_heading = "Transport"
+    )]
     transport: String,
-    /// Reverse-proxy non-Upgrade HTTP requests to this plain-HTTP backend
-    /// (http://host:port) instead of the static decoy page. Requires
-    /// --listen with --transport ws|wss.
-    #[arg(long = "decoy-backend", value_name = "URL")]
+    #[arg(long = "decoy-backend", value_name = "URL", help_heading = "Transport")]
     decoy_backend: Option<String>,
-    /// TCP keepalive interval; `0s` disables it (default 30s).
-    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration, help_heading = "Transport")]
     keepalive: Option<Duration>,
-    /// Reconnect backoff floor for --connect dials (default 500ms).
-    #[arg(long = "retry-min", value_name = "DURATION", value_parser = parse_duration)]
+    #[arg(long = "retry-min", value_name = "DURATION", value_parser = parse_duration, help_heading = "Reconnect")]
     retry_min: Option<Duration>,
-    /// Reconnect backoff ceiling for --connect dials (hub 10s, edge 5s).
-    #[arg(long = "retry-max", value_name = "DURATION", value_parser = parse_duration)]
+    #[arg(long = "retry-max", value_name = "DURATION", value_parser = parse_duration, help_heading = "Reconnect")]
     retry_max: Option<Duration>,
-    /// Reconnect attempt cap; 0 means unlimited (default).
-    #[arg(long = "retry-count", value_name = "N", value_parser = clap::value_parser!(u32))]
+    #[arg(long = "retry-count", value_name = "N", value_parser = clap::value_parser!(u32), help_heading = "Reconnect")]
     retry_count: Option<u32>,
-    /// TLS material for WSS links (server cert/key for listeners, client
-    /// trust material for dials).
     #[command(flatten)]
     tls: TlsArgs,
 }
 
-/// TLS options shared by hub and edge (flattened into both arg structs).
-///
-/// Only meaningful with `--transport wss`; the listener half needs
-/// `--tls-cert` + `--tls-key`, the dial half uses the trust flags. mTLS is
-/// not exposed on the CLI yet.
 #[derive(ClapArgs, Debug, Default)]
 struct TlsArgs {
-    /// Server certificate chain (PEM) for WSS listeners; requires --tls-key.
-    #[arg(long, value_name = "PEM")]
+    #[arg(long, value_name = "PEM", help_heading = "TLS")]
     tls_cert: Option<PathBuf>,
-    /// Server private key (PEM) for WSS listeners; requires --tls-cert.
-    #[arg(long, value_name = "PEM")]
+    #[arg(long, value_name = "PEM", help_heading = "TLS")]
     tls_key: Option<PathBuf>,
-    /// Extra CA bundle (PEM) to trust when dialing WSS; repeatable.
-    #[arg(long = "tls-ca", value_name = "PEM")]
+    #[arg(long = "tls-ca", value_name = "PEM", help_heading = "TLS")]
     tls_ca: Vec<PathBuf>,
-    /// Pin the server certificate by SHA-256 fingerprint (hex); mutually
-    /// exclusive with --tls-skip-verify.
-    #[arg(long, value_name = "SHA-256")]
+    #[arg(long, value_name = "SHA-256", help_heading = "TLS")]
     tls_fingerprint: Option<String>,
-    /// SNI / certificate-name override for WSS dials.
-    #[arg(long, value_name = "NAME")]
+    #[arg(long, value_name = "NAME", help_heading = "TLS")]
     tls_server_name: Option<String>,
-    /// Accept any server certificate (self-signed lab use); mutually
-    /// exclusive with --tls-fingerprint.
-    #[arg(long)]
+    #[arg(long, help_heading = "TLS")]
     tls_skip_verify: bool,
 }
 
 #[derive(ClapArgs, Debug)]
 struct EdgeArgs {
-    /// Listen for a hub connection, e.g. 0.0.0.0:8888.
-    #[arg(long, value_name = "host:port", conflicts_with = "connect")]
+    #[arg(
+        long,
+        value_name = "host:port",
+        conflicts_with = "connect",
+        help_heading = "Connection"
+    )]
     listen: Option<String>,
-    /// Connect to a hub listener, e.g. 10.0.0.5:9999.
-    #[arg(long, value_name = "host:port")]
+    #[arg(long, value_name = "host:port", help_heading = "Connection")]
     connect: Option<String>,
-    /// Outbound proxy URL for --connect dials:
-    /// http://, https://, socks5:// or socks5h:// (userinfo optional).
-    #[arg(long, value_name = "URL")]
+    #[arg(long, value_name = "URL", help_heading = "Connection")]
     proxy: Option<String>,
-    /// Shared password for per-hop Noise authentication.
-    #[arg(long, value_name = "password")]
+    #[arg(long, value_name = "password", help_heading = "Authentication")]
     passwd: Option<String>,
-    /// Link transport: `tcp` (default), `ws`, or `wss`.
-    #[arg(long, value_name = "tcp|ws|wss", default_value = "tcp")]
+    #[arg(
+        long,
+        value_name = "tcp|ws|wss",
+        default_value = "tcp",
+        help_heading = "Transport"
+    )]
     transport: String,
-    /// Reverse-proxy non-Upgrade HTTP requests to this plain-HTTP backend
-    /// (http://host:port) instead of the static decoy page. Requires
-    /// --listen with --transport ws|wss.
-    #[arg(long = "decoy-backend", value_name = "URL")]
+    #[arg(long = "decoy-backend", value_name = "URL", help_heading = "Transport")]
     decoy_backend: Option<String>,
-    /// TCP keepalive interval; `0s` disables it (default 30s).
-    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration, help_heading = "Transport")]
     keepalive: Option<Duration>,
-    /// Reconnect backoff floor for --connect dials (default 500ms).
-    #[arg(long = "retry-min", value_name = "DURATION", value_parser = parse_duration)]
+    #[arg(long = "retry-min", value_name = "DURATION", value_parser = parse_duration, help_heading = "Reconnect")]
     retry_min: Option<Duration>,
-    /// Reconnect backoff ceiling for --connect dials (hub 10s, edge 5s).
-    #[arg(long = "retry-max", value_name = "DURATION", value_parser = parse_duration)]
+    #[arg(long = "retry-max", value_name = "DURATION", value_parser = parse_duration, help_heading = "Reconnect")]
     retry_max: Option<Duration>,
-    /// Reconnect attempt cap; 0 means unlimited (default).
-    #[arg(long = "retry-count", value_name = "N", value_parser = clap::value_parser!(u32))]
+    #[arg(long = "retry-count", value_name = "N", value_parser = clap::value_parser!(u32), help_heading = "Reconnect")]
     retry_count: Option<u32>,
-    /// TLS material for WSS links (server cert/key for listeners, client
-    /// trust material for dials).
     #[command(flatten)]
     tls: TlsArgs,
 }
@@ -202,7 +220,12 @@ async fn main() {
         Cmd::Edge(args) => run_edge(args).await,
         Cmd::Ctl(args) => xproxy::ctl::run(args).await,
         Cmd::Version => {
-            println!("xproxy {}", xproxy::VERSION);
+            println!(
+                "XProxy {} · {} · by {}",
+                xproxy::VERSION,
+                xproxy::TAGLINE,
+                xproxy::AUTHOR
+            );
             0
         }
     };
@@ -410,11 +433,6 @@ async fn run_edge(args: EdgeArgs) -> i32 {
     run_guarded(xproxy::edge::run(config)).await
 }
 
-/// Race a runtime future against the platform shutdown wait and map the
-/// exit codes (130 interrupt-style / 143 terminate-style, design-v3 §5).
-///
-/// If the shutdown listeners cannot be installed the runtime runs
-/// unguarded, exactly as before.
 async fn run_guarded<F: Future<Output = i32>>(future: F) -> i32 {
     let mut shutdown = match xproxy::platform::signal::Shutdown::install() {
         Ok(shutdown) => shutdown,
@@ -430,8 +448,6 @@ fn normalize_opt(raw: Option<&str>) -> Result<Option<String>, String> {
     raw.map(normalize_endpoint).transpose()
 }
 
-/// Parse the `--transport` value. `wss` is recognized but rejected with a
-/// clear message until TLS material can be configured.
 fn transport_mode(raw: &str) -> Result<xproxy::transport::TransportMode, String> {
     match raw.to_ascii_lowercase().as_str() {
         "tcp" => Ok(xproxy::transport::TransportMode::Tcp),
@@ -441,15 +457,6 @@ fn transport_mode(raw: &str) -> Result<xproxy::transport::TransportMode, String>
     }
 }
 
-/// Map CLI TLS flags into the transport TLS config.
-///
-/// Rules (all reported as usage errors, exit 2):
-/// * TLS flags require `--transport wss`;
-/// * listeners need a matching `--tls-cert`/`--tls-key` pair (both or
-///   neither, and required when a listener is configured);
-/// * `--tls-fingerprint` and `--tls-skip-verify` are mutually exclusive
-///   (two different trust models - no silent precedence);
-/// * referenced files must exist and contain PEM material.
 fn build_tls_config(
     mode: xproxy::transport::TransportMode,
     tls: &TlsArgs,
@@ -471,7 +478,6 @@ fn build_tls_config(
         return Ok(TlsConfig::default());
     }
 
-    // Server half: a matching cert/key pair, required for listeners.
     match (&tls.tls_cert, &tls.tls_key) {
         (Some(cert), Some(key)) => {
             check_pem_file(cert, "certificate")?;
@@ -493,8 +499,6 @@ fn build_tls_config(
         );
     }
 
-    // Client half: fingerprint and skip-verify are different trust models and
-    // must never be silently combined.
     if tls.tls_fingerprint.is_some() && tls.tls_skip_verify {
         return Err(
             "--tls-fingerprint and --tls-skip-verify are mutually exclusive (pick one trust mode)"
@@ -543,11 +547,6 @@ fn build_tls_config(
     Ok(TlsConfig { client, server })
 }
 
-/// Validate `--proxy` and build the transport proxy config.
-///
-/// `--proxy` only applies to outbound `--connect` dials; a listener-only or
-/// connect-less invocation is a usage error (exit 2). Invalid schemes/URLs are
-/// rejected here, before any listener or dial is opened.
 fn build_proxy_config(
     raw: Option<&str>,
     has_connect: bool,
@@ -563,9 +562,6 @@ fn build_proxy_config(
         .map_err(|error| format!("invalid --proxy URL: {error}"))
 }
 
-/// Role-specific reconnect defaults used when no explicit retry policy is
-/// supplied. These match the pre-CLI runtime behavior and must not inherit
-/// `LinkConfig`'s library defaults.
 #[derive(Clone, Copy, Debug)]
 enum RetryRole {
     Hub,
@@ -581,8 +577,6 @@ impl RetryRole {
     }
 }
 
-/// `--keepalive` mapping: omitted keeps the existing 30s default, `0s`
-/// disables it, and every other value is passed through.
 fn build_keepalive(value: Option<Duration>) -> Option<Duration> {
     match value {
         None => Some(Duration::from_secs(30)),
@@ -591,11 +585,6 @@ fn build_keepalive(value: Option<Duration>) -> Option<Duration> {
     }
 }
 
-/// Build the optional reconnect policy from the CLI flags.
-///
-/// No retry flag means `None`, preserving the runtime's role-specific legacy
-/// fallback. Any retry flag constructs a policy, filling unspecified values
-/// from the role defaults. Retry flags are usage errors without `--connect`.
 fn build_retry_policy(
     role: RetryRole,
     retry_min: Option<Duration>,
@@ -630,20 +619,10 @@ fn build_retry_policy(
         max,
         factor: 2.0,
         jitter: 0.0,
-        // 0 means unlimited; omitted also means unlimited.
         max_attempts: retry_count.filter(|count| *count > 0),
     }))
 }
 
-/// Map the `--decoy-backend` flag onto the transport decoy config.
-///
-/// Rules (all reported as usage errors, exit 2):
-/// * the flag requires `--transport ws` or `wss` (TCP has no HTTP surface);
-/// * it configures a listener, so `--listen` must be present;
-/// * the URL must be a plain `http://host:port` authority (no path, query,
-///   fragment or userinfo; `https` backends are not supported yet).
-///
-/// Without the flag the static decoy page is kept, unchanged.
 fn build_decoy_config(
     mode: xproxy::transport::TransportMode,
     has_listen: bool,
@@ -671,7 +650,6 @@ fn build_decoy_config(
     })
 }
 
-/// Usage-time sanity check: the file exists, is readable and holds PEM text.
 fn check_pem_file(path: &std::path::Path, what: &str) -> Result<(), String> {
     let bytes = std::fs::read(path)
         .map_err(|error| format!("cannot read {what} {}: {error}", path.display()))?;
@@ -686,8 +664,6 @@ fn check_pem_file(path: &std::path::Path, what: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Listen addresses are always `host:port`; WS/WSS additionally reject URL
-/// schemes that would silently end up in the bind call. TCP is unchanged.
 fn normalize_listen_for(
     mode: xproxy::transport::TransportMode,
     raw: Option<&str>,
@@ -705,9 +681,6 @@ fn normalize_listen_for(
     }
 }
 
-/// Dial addresses: TCP keeps the existing `host:port` normalization; WS/WSS
-/// accept `ws(s)://host[:port][/path]` (path preserved) or bare `host:port`,
-/// and reject mismatched or unknown schemes.
 fn normalize_connect_for(
     mode: xproxy::transport::TransportMode,
     raw: Option<&str>,
@@ -730,11 +703,6 @@ fn normalize_connect_for(
     }
 }
 
-/// Expand repeatable `--forward-local`/`--forward-remote` specs into commands.
-///
-/// Each spec is `host:port:port`; the command name selects which port is the
-/// listener. IPv4 (or a hostname without colons) is required because `:` is the
-/// field separator; use `-c` for bracketed IPv6.
 fn expand_forwards(specs: &[String], kind: &str) -> Result<Vec<String>, String> {
     specs
         .iter()
@@ -819,7 +787,30 @@ fn parse_duration(raw: &str) -> Result<Duration, String> {
 
 #[cfg(test)]
 mod tests {
+    use clap::CommandFactory;
+
     use super::*;
+
+    #[test]
+    fn cli_help_is_compact() {
+        let mut cmd = Cli::command();
+        let help = cmd.render_long_help().to_string();
+        assert!(help.contains("Usage:"));
+        assert!(help.contains("Commands:"));
+        assert!(help.contains("Options:"));
+        assert!(help.contains("hub"));
+        assert!(help.contains("Quick start:"));
+        assert!(help.contains("xproxy hub"));
+        assert!(!help.contains("Start the hub"));
+        assert!(!help.contains("Start an edge"));
+        assert!(help.contains("by Xyuxu"));
+    }
+
+    #[test]
+    fn cli_version_shows_author() {
+        let version = Cli::command().render_long_version();
+        assert_eq!(version, format!("xproxy {} · by Xyuxu\n", xproxy::VERSION));
+    }
 
     #[test]
     fn normalizes_endpoints() {
@@ -836,7 +827,6 @@ mod tests {
         use xproxy::transport::TransportMode;
         assert!(matches!(transport_mode("tcp").unwrap(), TransportMode::Tcp));
         assert!(matches!(transport_mode("WS").unwrap(), TransportMode::Ws));
-        // wss is now a real mode (TLS options validated separately).
         assert!(matches!(transport_mode("wss").unwrap(), TransportMode::Wss));
         assert!(transport_mode("quic").is_err());
     }
@@ -848,13 +838,11 @@ mod tests {
             mode: TransportMode::Ws,
             ..Default::default()
         };
-        // URL form preserved verbatim, path intact.
         assert_eq!(
             cfg.normalize_connect_address("ws://10.0.0.5:9999/sub")
                 .unwrap(),
             "ws://10.0.0.5:9999/sub"
         );
-        // Bare host:port canonicalized (default port applies when omitted).
         assert_eq!(
             cfg.normalize_connect_address("10.0.0.5:9999").unwrap(),
             "10.0.0.5:9999"
@@ -867,7 +855,6 @@ mod tests {
             cfg.normalize_connect_address("[2001:db8::1]:9000").unwrap(),
             "[2001:db8::1]:9000"
         );
-        // Mismatched / unknown schemes rejected.
         assert!(cfg
             .normalize_connect_address("wss://10.0.0.5:9999")
             .is_err());
@@ -875,7 +862,6 @@ mod tests {
             .normalize_connect_address("http://10.0.0.5:9999")
             .is_err());
         assert!(cfg.normalize_connect_address("10.0.0.5:0").is_err());
-        // TCP unchanged: bare form only.
         let tcp = xproxy::transport::LinkConfig {
             mode: TransportMode::Tcp,
             ..Default::default()
@@ -896,7 +882,6 @@ mod tests {
         };
         cfg.validate_listen_address("127.0.0.1:9000").unwrap();
         assert!(cfg.validate_listen_address("ws://127.0.0.1:9000").is_err());
-        // TCP listen stays on the existing normalization path (no new checks).
         let tcp = xproxy::transport::LinkConfig {
             mode: TransportMode::Tcp,
             ..Default::default()
@@ -922,22 +907,18 @@ mod tests {
     fn decoy_backend_flag_validation() {
         use xproxy::transport::TransportMode;
 
-        // TCP has no HTTP surface for a decoy.
         let error = build_decoy_config(TransportMode::Tcp, true, Some("http://127.0.0.1:8080"))
             .unwrap_err();
         assert!(error.contains("--transport ws or wss"), "{error}");
 
-        // The flag configures a listener; there must be one.
         let error = build_decoy_config(TransportMode::Ws, false, Some("http://127.0.0.1:8080"))
             .unwrap_err();
         assert!(error.contains("--listen"), "{error}");
 
-        // https backends are explicitly unsupported in this version.
         let error =
             build_decoy_config(TransportMode::Ws, true, Some("https://example.test")).unwrap_err();
         assert!(error.contains("http://"), "{error}");
 
-        // Paths, queries, fragments, userinfo and malformed ports are rejected.
         for url in [
             "http://example.test/base",
             "http://example.test/?a=1",
@@ -948,13 +929,10 @@ mod tests {
             "http://host:0",
             "http://host:99999",
             "example.test:8080",
-            // Garbage after the closing bracket is rejected, not dropped.
             "http://[::1]junk",
             "http://[::1]:80x",
-            // Bracketed authorities must be real IPv6 addresses.
             "http://[zz::1]:80",
             "http://[999.1.1.1]:80",
-            // Host characters that cannot appear in a valid authority.
             "http://exa mple.test",
             "http://back\\slash.test",
             "http://host%zone.test",
@@ -965,7 +943,6 @@ mod tests {
             );
         }
 
-        // Valid forms parse into host/port.
         let config = build_decoy_config(TransportMode::Wss, true, Some("http://127.0.0.1:8080"))
             .expect("valid decoy backend");
         let backend = config.backend.expect("backend set");
@@ -983,7 +960,6 @@ mod tests {
         assert_eq!(backend.host, "::1");
         assert_eq!(backend.port, 9000);
 
-        // Without the flag the static decoy page is kept unchanged.
         let config = build_decoy_config(TransportMode::Ws, true, None).unwrap();
         assert!(config.backend.is_none());
         assert!(config.enabled);
@@ -1247,8 +1223,6 @@ mod tests {
             assert!(error.contains("--retry-max"), "{error}");
         }
 
-        // The edge default ceiling is 5s, so a 10s floor is invalid without
-        // an explicit larger maximum.
         let error = build_retry_policy(
             RetryRole::Edge,
             Some(Duration::from_secs(10)),

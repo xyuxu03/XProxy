@@ -1,11 +1,3 @@
-//! Hub-side NodeOps: executes Open requests addressed to the hub itself.
-//!
-//! * `dial_back` — the `forward remote` return flow (§4.4): dial
-//!   `lhost:lport`, open the data stream, ack, only then pump;
-//! * `exec` — hub-context command execution with stdio bridged through the
-//!   data stream;
-//! * registry/events upkeep hooks run here as well.
-
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -18,20 +10,13 @@ use crate::wire::pump::pump_tcp;
 use crate::wire::session::PeerInfo;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
-/// Raw-target dial timeout (`dial_back`).
 const DIAL_TIMEOUT: Duration = Duration::from_secs(8);
 
-// --- NodeOps ------------------------------------------------------------------
-
-/// Slot-bound ops: the driver spawns before the runtime exists, so the ops
-/// struct carries a shared `OnceLock` the runtime fills in immediately after.
 pub struct HubNodeOps {
     slot: Arc<OnceLock<HubRuntimeHandle>>,
 }
 
 impl HubNodeOps {
-    /// Create the ops object together with its shared slot. Clone the slot
-    /// into `HubRuntime::new`.
     pub fn new() -> (Arc<Self>, Arc<OnceLock<HubRuntimeHandle>>) {
         let slot: Arc<OnceLock<HubRuntimeHandle>> = Arc::new(OnceLock::new());
         (
@@ -50,8 +35,6 @@ impl HubNodeOps {
 impl Default for HubNodeOps {
     fn default() -> Self {
         let (ops, _slot) = HubNodeOps::new();
-        // Default is only used by tests; leak-free via Arc cycle is fine
-        // because the runtime slot is never set here.
         match Arc::try_unwrap(ops) {
             Ok(v) => v,
             Err(_) => unreachable!("freshly created Arc has one owner"),
@@ -72,8 +55,6 @@ impl NodeOps for HubNodeOps {
         };
 
         match open.kind {
-            // §4.4: hub dials lhost:lport, opens the data stream, acks, and
-            // only then pumps (data never precedes the OpenAck).
             StreamKind::DialBack => {
                 let sock = match dial_target(&open.target, DIAL_TIMEOUT).await {
                     Ok(s) => s,
@@ -111,7 +92,6 @@ impl NodeOps for HubNodeOps {
                     }
                 }
             }
-            // Hub-context exec: run locally, stream stdout/stderr back.
             StreamKind::Exec => {
                 let mut command = crate::platform::process::shell_command(&open.target);
                 command
@@ -132,8 +112,6 @@ impl NodeOps for HubNodeOps {
                     cancel,
                 };
                 if let Err(e) = table.insert(rec).await {
-                    // The child already exists: tear its whole tree down
-                    // instead of leaking it behind a refused open.
                     child
                         .kill_and_reap(
                             crate::platform::process::REAP_BOUND,
@@ -173,8 +151,6 @@ impl NodeOps for HubNodeOps {
                             };
                             tokio::select! {
                                 _ = g.cancelled() => {
-                                    // Tree kill (process group / Job
-                                    // Object) with a bounded reap.
                                     child
                                         .kill_and_reap(
                                             crate::platform::process::REAP_BOUND,
@@ -183,10 +159,6 @@ impl NodeOps for HubNodeOps {
                                         .await;
                                 }
                                 _ = work => {
-                                    // Natural completion (the copiers end
-                                    // at the tree's stdout EOF): reap the
-                                    // shell and sweep any straggler, same
-                                    // semantics as the edge exec pump.
                                     let _ = child
                                         .wait()
                                         .await;

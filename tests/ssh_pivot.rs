@@ -1,8 +1,3 @@
-//! Real SSH pivot E2E: hub -> ssh -W -> edge listener -> SOCKS target.
-//!
-//! Unix-only: the harness drives a real `/usr/sbin/sshd` and POSIX
-//! permissions. A Windows OpenSSH smoke counterpart will live elsewhere.
-
 #![cfg(unix)]
 
 mod common;
@@ -467,15 +462,6 @@ async fn ssh_pivot_attaches_edge_and_socks_reaches_target() {
         panic!("ssh pivot E2E failed: {error}\n{logs}");
     }
 
-    // The pivot lifecycle claim, end to end on the production path: the
-    // hub exits normally (no kill), its runtime teardown drops the pivot
-    // transport, and the transport's drop guard must take the system
-    // `ssh -W` tree down with it. The process exit is awaited first so
-    // the observation is deterministic; then poll bounded for the sync
-    // kill to land in /proc.
-    // The hub must be fully gone before judging the ssh tree: its exit
-    // drops the runtime, the pivot transport, and the scoped ssh child
-    // (the drop guard kills synchronously during teardown).
     if let Some(hub_process) = hub.as_mut() {
         let _joined = tokio::time::timeout(Duration::from_secs(10), hub_process.wait())
             .await

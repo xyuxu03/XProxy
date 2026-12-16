@@ -1,10 +1,3 @@
-//! Plain-WebSocket end-to-end tests over the real binaries (no TLS yet).
-//!
-//! Covers: single-hop WS SOCKS/curl, two-hop WS SOCKS/curl with the same
-//! topology/deep-node assertions as the TCP tests, the decoy HTTP backend
-//! answering non-Upgrade probes on a WS listener without leaking a fingerprint,
-//! and the real `--decoy-backend` reverse proxy coexisting with WS tunnels.
-
 mod common;
 
 use std::process::Stdio;
@@ -87,7 +80,6 @@ async fn send_request(
     Ok(())
 }
 
-/// Read lines until the result with `id` arrives (bounded per line read).
 async fn read_result(
     reader: &mut BufReader<ChildStdout>,
     id: &str,
@@ -102,8 +94,6 @@ async fn read_result(
     }
 }
 
-/// Single hop over plain WebSocket: edge dials the hub's WS listener and the
-/// hub serves SOCKS5 through it.
 #[tokio::test]
 async fn ws_single_hop_socks5_reaches_http_target() {
     let ports = free_ports(2);
@@ -205,9 +195,6 @@ async fn ws_single_hop_socks5_reaches_http_target() {
     assert_eq!(body.expect("curl failed"), expected_body, "{log_text}");
 }
 
-/// Two hops over plain WebSocket: hub dials edge1's WS listener, edge2 dials
-/// the same listener; the deep node serves SOCKS5. Assertions mirror the TCP
-/// two-hop harness (parents, depths, distinct numbers, deep SOCKS).
 #[tokio::test]
 async fn ws_two_hop_socks5_reaches_http_target_via_deep_edge() {
     let passwd = "ws-two-hop-test-password";
@@ -273,7 +260,6 @@ async fn ws_two_hop_socks5_reaches_http_target_via_deep_edge() {
 
     let mut edge2: Option<Child> = None;
     let setup: Result<u64, String> = async {
-        // hello comes first on the JSONL stream (an event, not a result).
         let hello = timeout(Duration::from_secs(10), read_json_line(&mut reader))
             .await
             .map_err(|_| "hello timed out".to_string())??;
@@ -281,7 +267,6 @@ async fn ws_two_hop_socks5_reaches_http_target_via_deep_edge() {
             return Err(format!("expected hello first: {hello}"));
         }
 
-        // Wait for edge1 first so it knows its root before edge2 attaches.
         send_request(
             &mut hub_stdin,
             "w1",
@@ -436,8 +421,6 @@ async fn ws_two_hop_socks5_reaches_http_target_via_deep_edge() {
     );
 }
 
-/// A non-Upgrade HTTP GET against a WS listener must get the generic decoy
-/// page — never an xproxy version/health fingerprint.
 #[tokio::test]
 async fn ws_listener_decoy_serves_generic_http() {
     let ports = free_ports(1);
@@ -460,7 +443,6 @@ async fn ws_listener_decoy_serves_generic_http() {
         .kill_on_drop(true)
         .spawn()
         .expect("spawn edge with ws listener");
-    // Give the listener a moment to bind.
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     let mut raw = TcpStream::connect(&listen)
@@ -502,9 +484,6 @@ async fn ws_listener_decoy_serves_generic_http() {
     );
 }
 
-/// A hub WS listener with a real `--decoy-backend`: plain HTTP requests are
-/// reverse-proxied while a SOCKS tunnel runs over the same WS transport at the
-/// same time — the two paths must not interfere.
 #[tokio::test]
 async fn ws_decoy_backend_proxies_http_alongside_socks() {
     let ports = free_ports(4);
@@ -617,7 +596,6 @@ async fn ws_decoy_backend_proxies_http_alongside_socks() {
     let decoy_url = format!("http://{listen}/live-check?token=probe");
     let socks_args = ["--socks5-hostname", &socks_addr, &socks_url];
     let decoy_args = [&decoy_url as &str];
-    // SOCKS through the WS tunnel and decoy reverse-proxying run concurrently.
     let (socks_result, decoy_result) = tokio::join!(
         timeout(Duration::from_secs(20), run_curl(&socks_args)),
         timeout(Duration::from_secs(20), run_curl(&decoy_args))
@@ -718,8 +696,6 @@ async fn ws_decoy_backend_proxies_http_alongside_socks() {
     );
 }
 
-/// An edge WS listener with `--decoy-backend`: success paths plus the error
-/// mapping (unreachable backend → 502, oversized body → 413) over real binaries.
 #[tokio::test]
 async fn edge_decoy_backend_success_and_error_paths() {
     let ports = free_ports(3);
@@ -742,11 +718,6 @@ async fn edge_decoy_backend_success_and_error_paths() {
     }))
     .await;
 
-    // A backend the proxy deterministically cannot reach: on Unix a
-    // probe-certified low port (immediate ECONNREFUSED), on Windows
-    // http://0.0.0.0:9 (immediate WSAEADDRNOTAVAIL, os error 10049 — the
-    // runner drops low-port dials, so the refusal probe is unusable there).
-    // The URL is used verbatim; its authority is never rewritten.
     let backend_url = find_unreachable_backend_url().await;
 
     let base = std::env::temp_dir().join(format!(
@@ -799,7 +770,6 @@ async fn edge_decoy_backend_success_and_error_paths() {
         .expect("spawn edge with refused backend");
     tokio::time::sleep(Duration::from_millis(400)).await;
 
-    // GET through the live backend.
     let get = timeout(
         Duration::from_secs(20),
         run_curl_probe(&[&format!("http://{live_listen}/anything?here")]),
@@ -808,7 +778,6 @@ async fn edge_decoy_backend_success_and_error_paths() {
     .expect("GET timed out")
     .unwrap_or_else(|error| panic!("GET decoy failed: {error}"));
 
-    // POST with a real body.
     let post = timeout(
         Duration::from_secs(20),
         run_curl(&[
@@ -822,7 +791,6 @@ async fn edge_decoy_backend_success_and_error_paths() {
     .await
     .expect("POST timed out");
 
-    // Oversized declared body: answered 413 without the body being read.
     let oversized = timeout(Duration::from_secs(10), async {
         let mut raw = TcpStream::connect(&live_listen)
             .await
@@ -846,7 +814,6 @@ async fn edge_decoy_backend_success_and_error_paths() {
     .await
     .expect("413 probe timed out");
 
-    // Refused backend → 502, never a fake success.
     let refused = timeout(
         Duration::from_secs(20),
         run_curl_probe(&[&format!("http://{refused_listener}/down")]),
