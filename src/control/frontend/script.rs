@@ -6,6 +6,7 @@ use crate::control::jsonl::{self, EventLine};
 
 use super::listen_address;
 use super::render::{render_error, render_outcome};
+use super::style::Style;
 
 pub async fn run_script<B: Backend, W: Write, L: Write>(
     exec: &Executor<B>,
@@ -20,13 +21,13 @@ pub async fn run_script<B: Backend, W: Write, L: Write>(
     let commands = match options.script_commands() {
         Ok(commands) => commands,
         Err(error) => {
-            return render_error(&error, "", out, log, options.json).unwrap_or(1);
+            return render_error(&error, "", out, log, options.json, Style::PLAIN).unwrap_or(1);
         }
     };
 
     for raw in commands {
         let outcome = exec.execute_line(&raw).await;
-        if render_outcome(&outcome, out, log, options.json).is_err() {
+        if render_outcome(&outcome, out, log, options.json, Style::PLAIN).is_err() {
             return 1;
         }
         if let Err(error) = &outcome.result {

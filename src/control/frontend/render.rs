@@ -6,25 +6,28 @@ use crate::control::error::ControlError;
 use crate::control::executor::CommandOutcome;
 use crate::control::jsonl;
 
+use super::style::Style;
+
 pub(super) fn render_outcome<W: Write, L: Write>(
     outcome: &CommandOutcome,
     out: &mut W,
     log: &mut L,
     json: bool,
+    style: Style,
 ) -> io::Result<i32> {
     match &outcome.result {
         Ok(data) => {
             if json {
                 jsonl::write_ok(out, "?", &outcome.name, data)?;
             } else {
-                let text = render_human(&outcome.name, data);
+                let text = render_human_styled(&outcome.name, data, style);
                 if !text.is_empty() {
                     writeln!(out, "{text}")?;
                 }
             }
             Ok(0)
         }
-        Err(error) => render_error(error, &outcome.name, out, log, json),
+        Err(error) => render_error(error, &outcome.name, out, log, json, style),
     }
 }
 
@@ -34,20 +37,25 @@ pub(super) fn render_error<W: Write, L: Write>(
     out: &mut W,
     log: &mut L,
     json: bool,
+    style: Style,
 ) -> io::Result<i32> {
     if json {
         jsonl::write_err(out, "?", cmd, error)?;
         let _ = log;
     } else {
-        writeln!(out, "[-] {}", error.message)?;
+        writeln!(out, "{} {}", style.red("[-]"), style.red(&error.message))?;
         if let Some(hint) = &error.hint {
-            writeln!(out, "    hint: {hint}")?;
+            writeln!(out, "    {} {}", style.dim("hint:"), style.dim(hint))?;
         }
     }
     Ok(error.exit_code())
 }
 
 pub fn render_human(cmd: &str, data: &Value) -> String {
+    render_human_styled(cmd, data, Style::PLAIN)
+}
+
+fn render_human_styled(cmd: &str, data: &Value, style: Style) -> String {
     if let Some(human) = data.get("human").and_then(Value::as_str) {
         return human.to_string();
     }
@@ -57,7 +65,7 @@ pub fn render_human(cmd: &str, data: &Value) -> String {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
-        "topo" | "topology" => render_topology(data),
+        "topo" | "topology" => render_topology(data, style),
         "wait" => format!(
             "connected: {} edge(s)",
             data.get("count").map(Value::to_string).unwrap_or_default()
@@ -171,7 +179,7 @@ pub fn render_human(cmd: &str, data: &Value) -> String {
     }
 }
 
-fn render_topology(data: &Value) -> String {
+fn render_topology(data: &Value, style: Style) -> String {
     if let Some(text) = data.get("text").and_then(Value::as_str) {
         return text.to_string();
     }
@@ -181,7 +189,10 @@ fn render_topology(data: &Value) -> String {
             .iter()
             .filter(|entry| entry.get("role").and_then(Value::as_str) != Some("hub"))
             .count();
-        out.push_str(&format!("{edge_count} edge(s)\n"));
+        out.push_str(&format!(
+            "{} edge(s)\n",
+            style.bold(&edge_count.to_string())
+        ));
         for entry in entries {
             let number = entry
                 .get("number")
@@ -215,8 +226,13 @@ fn render_topology(data: &Value) -> String {
                 }
             }
             out.push_str(&format!(
-                "  {number}  {name}  {}{}\n",
-                if online { "online" } else { "offline" },
+                "  {}  {name}  {}{}\n",
+                style.cyan(&number),
+                if online {
+                    style.green("online")
+                } else {
+                    style.red("offline")
+                },
                 if extras.is_empty() {
                     String::new()
                 } else {

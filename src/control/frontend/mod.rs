@@ -1,6 +1,7 @@
 mod jsonl;
 mod render;
 mod script;
+mod style;
 #[cfg(test)]
 mod test_support;
 mod tty;
@@ -49,7 +50,8 @@ pub async fn run<B: Backend>(options: ControlOptions, backend: B) -> i32 {
 
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let mut out = io::stdout();
-    run_tty(&exec, &options, stdin, &mut out).await
+    let style = style::Style::detect();
+    tty::run_tty_styled(&exec, &options, stdin, &mut out, style).await
 }
 
 fn listen_address(cmd: &str, data: &Value) -> Option<String> {
