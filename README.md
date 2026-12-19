@@ -247,9 +247,3 @@ Windows 核心功能与真实 OpenSSH pivot 由 `windows-latest` CI 覆盖。Lin
 ## 项目来源
 
 XProxy 是我们用 Rust 自研的多跳代理，协议、传输层和控制端都由我们实现。早期结构参考了 [Venom](https://github.com/Dliv3/Venom)，传输设计借鉴了 [chisel](https://github.com/jpillora/chisel)。详见 [NOTICE](NOTICE)。
-
-## 许可证
-
-XProxy 采用 [GNU Affero General Public License v3.0](LICENSE)（`AGPL-3.0-only`）。第三方组件保留各自的许可。项目维护者不提供商业支持。
-
-此前按 MIT 发布的版本仍适用[当时的许可](notices/previous-mit.txt)。

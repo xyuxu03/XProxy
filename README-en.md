@@ -247,9 +247,3 @@ Windows core functionality and a real OpenSSH pivot are covered by `windows-late
 ## Project origins
 
 XProxy is an independent Rust implementation. The team wrote its protocol, transport, and control plane. [Venom](https://github.com/Dliv3/Venom) influenced the early structure, and [chisel](https://github.com/jpillora/chisel) informed the transport design. See [NOTICE](NOTICE).
-
-## License
-
-XProxy is licensed under the [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`). Third-party components retain their own licenses. The maintainers do not provide commercial support.
-
-Copies previously released under MIT retain their [original license](notices/previous-mit.txt).
