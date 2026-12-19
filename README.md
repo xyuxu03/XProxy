@@ -1,6 +1,6 @@
 <div align="center">
   <h1>XProxy</h1>
-  <p><strong>面向授权安全测试的树形多跳代理</strong></p>
+  <p><strong>用 Rust 写的多跳代理，支持 Linux 和 Windows</strong></p>
 </div>
 
 <p align="center">
@@ -12,26 +12,9 @@
 
 [简体中文](README.md) ｜ [English](README-en.md)
 
-## 简介
+XProxy 把控制台和代理节点打包在同一个可执行文件里。**hub** 是控制台，**edge** 是代理节点。一个 hub 可以管理多个 edge，节点之间也可以逐级连接，形成一棵树。
 
-XProxy 是一个用 Rust 编写的多级代理工具。hub 是控制节点，edge 逐级接入形成树形拓扑。操作者通过 hub 的交互控制台或 JSONL 控制面，经任意在线 edge 建立 SOCKS5、端口转发、文件传输、命令执行和 SSH 隧道。
-
-## 特性
-
-- 树形多跳拓扑与稳定节点编号
-- 多级 SOCKS5 代理
-- 本地与远程端口转发
-- 动态 `bind` / `dial` 接入节点
-- SSH `-W` 隧道
-- 文件上传与下载
-- 一次性命令执行，返回真实退出状态
-- 每跳独立 Noise 加密，yamux 多路复用
-- TCP、WS、WSS 传输
-- 出站 HTTP CONNECT / SOCKS5 代理
-- WS/WSS 真实 HTTP decoy backend
-- 可配置 keepalive 与重连策略
-- 交互式控制台、批量命令与 JSONL
-- Linux / Windows；Linux 支持端口复用触发
+控制台用编号区分节点，用颜色标出在线和离线状态。设置 `NO_COLOR` 或把输出重定向到文件时，颜色会自动关闭。批处理和 JSONL 输出始终是纯文本。
 
 `exec` 只执行一次性命令，不提供交互式远程 shell 或 PTY。
 
@@ -196,8 +179,6 @@ xproxy edge --connect proxy.example.com:9999 --passwd 'ChangeMe!' \
 - `--retry-min` / `--retry-max` / `--retry-count`：connect 模式的重连退避与次数策略。
 - `--tls-ca`、`--tls-fingerprint`、`--tls-server-name`：WSS 拨号端的证书校验选项。
 
-nginx、Caddy、Cloudflare 和证书配置见 [WSS 部署](docs/deploy-wss.md)，完整参数见 [传输文档](docs/transport.md)。
-
 ## 自动化
 
 批量执行：
@@ -216,8 +197,6 @@ xproxy hub --connect 192.168.1.10:9999 --passwd 'ChangeMe!' \
 {"v":1,"id":"a1","type":"result","cmd":"proxy socks","ok":true,"data":{"tunnel_id":"t1","listen":"127.0.0.1:11080","detail":"socks5 127.0.0.1:11080"}}
 ```
 
-完整 JSONL 协议、错误码和退出码见 [控制面协议](docs/control.md)。
-
 ## 注意事项
 
 - `topo` 是标准命令，`topology` 是兼容别名。
@@ -226,18 +205,9 @@ xproxy hub --connect 192.168.1.10:9999 --passwd 'ChangeMe!' \
 - `ctl port-reuse` 仅支持 Linux，其他平台在联网前以退出码 2 拒绝。
 - `--tls-skip-verify` 仅用于自签实验环境，生产环境应使用 CA 或证书指纹。
 
-## 文档
-
-| 文档 | 内容 |
-|---|---|
-| [自动化与命令参考](docs/control.md) | CLI、控制命令、JSONL、退出码、Python 示例 |
-| [传输层](docs/transport.md) | TCP / WS / WSS、代理、decoy、keepalive、重连 |
-| [WSS 部署](docs/deploy-wss.md) | nginx、Caddy、Cloudflare、证书与长连接 |
-| [协议设计](docs/design-v3.md) | v3 协议、拓扑、加密与模块契约 |
-| [故障排查](docs/troubleshooting.md) | 常见错误与处理方式 |
-| [性能测试](tests/bench/README.md) | 单跳 / 两跳基准复现 |
-
 ## 开发与验证
+
+单跳和两跳的基准测试见[性能测试说明](tests/bench/README.md)。
 
 ```bash
 cargo fmt --check

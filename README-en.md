@@ -1,6 +1,6 @@
 <div align="center">
   <h1>XProxy</h1>
-  <p><strong>Tree-shaped multi-hop proxy for authorized security testing</strong></p>
+  <p><strong>A multi-hop proxy for Linux and Windows, written in Rust</strong></p>
 </div>
 
 <p align="center">
@@ -12,28 +12,9 @@
 
 [简体中文](README.md) ｜ [English](README-en.md)
 
-## Overview
+XProxy ships as a single executable with two roles. The **hub** runs the console and each **edge** is a proxy node. A hub can manage several edges, and edges can form branches of a tree.
 
-XProxy is a multi-hop proxy tool written in Rust. A hub is the control node, and edges connect level by level to form a tree. Through the hub's interactive console or JSONL control plane, operators can establish SOCKS5, port forwarding, file transfer, command execution, and SSH tunnels through any online edge.
-
-Every hop performs an independent Noise handshake, and business streams and RPC are multiplexed with yamux. Linux releases are static musl binaries; Windows releases are PE images with a static CRT. Neither depends on OpenSSL.
-
-## Features
-
-- Tree-shaped multi-hop topology with stable node numbering
-- Multi-hop SOCKS5 proxy
-- Local and remote port forwarding
-- Dynamic `bind` / `dial` node attachment
-- SSH `-W` tunnels
-- File upload and download
-- One-shot command execution with real exit status
-- Independent Noise encryption per hop and yamux multiplexing
-- TCP, WS, and WSS transports
-- Outbound HTTP CONNECT / SOCKS5 proxies
-- Real HTTP decoy backend on WS/WSS listeners
-- Configurable keepalive and reconnect policies
-- Interactive console, batch commands, and JSONL
-- Linux / Windows; Linux supports the port-reuse trigger
+The console identifies nodes by number and uses color to show which ones are online. Setting `NO_COLOR` or redirecting stdout disables color. Batch and JSONL output always use plain text.
 
 `exec` runs one-shot commands only. It does not provide an interactive remote shell or PTY.
 
@@ -198,8 +179,6 @@ xproxy edge --connect proxy.example.com:9999 --passwd 'ChangeMe!' \
 - `--retry-min` / `--retry-max` / `--retry-count`: reconnect backoff and attempt policy in connect mode.
 - `--tls-ca`, `--tls-fingerprint`, `--tls-server-name`: certificate options for WSS dialers.
 
-See [WSS deployment](docs/deploy-wss.md) for nginx, Caddy, Cloudflare, and certificate configuration, and [transport](docs/transport.md) for the complete flag reference.
-
 ## Automation
 
 Batch execution:
@@ -218,8 +197,6 @@ Request and result example:
 {"v":1,"id":"a1","type":"result","cmd":"proxy socks","ok":true,"data":{"tunnel_id":"t1","listen":"127.0.0.1:11080","detail":"socks5 127.0.0.1:11080"}}
 ```
 
-See [control protocol](docs/control.md) for the full JSONL protocol, error codes, and exit codes.
-
 ## Notes
 
 - `topo` is the canonical command; `topology` remains an alias.
@@ -228,18 +205,9 @@ See [control protocol](docs/control.md) for the full JSONL protocol, error codes
 - `ctl port-reuse` is Linux-only; other platforms exit 2 before any network activity.
 - Use `--tls-skip-verify` only in self-signed lab environments; production should use a CA or certificate fingerprint.
 
-## Documentation
-
-| Document | Contents |
-|---|---|
-| [Automation and command reference](docs/control.md) | CLI, control commands, JSONL, exit codes, Python examples |
-| [Transport](docs/transport.md) | TCP / WS / WSS, proxies, decoy, keepalive, reconnect |
-| [WSS deployment](docs/deploy-wss.md) | nginx, Caddy, Cloudflare, certificates, long-lived connections |
-| [Protocol design](docs/design-v3.md) | v3 protocol, topology, encryption, and module contracts |
-| [Troubleshooting](docs/troubleshooting.md) | Common errors and remedies |
-| [Benchmarks](tests/bench/README.md) | Reproducing single-hop and two-hop benchmarks |
-
 ## Development
+
+See the [benchmarks](tests/bench/README.md) for single-hop and two-hop tests.
 
 ```bash
 cargo fmt --check
