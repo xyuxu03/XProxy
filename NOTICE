@@ -10,3 +10,7 @@ chisel: https://github.com/jpillora/chisel
 
 The protocol, encryption, transport, and control plane in this repository are
 implemented and maintained by the XProxy authors.
+
+The current project license is GNU AGPL version 3 (see LICENSE).
+The change does not affect copies previously distributed under the MIT
+license. The original MIT notice is reproduced in notices/previous-mit.txt.

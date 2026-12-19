@@ -8,6 +8,7 @@
   <a href="https://github.com/xyuxu03/XProxy/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/xyuxu03/XProxy/ci.yml?branch=main&amp;style=flat-square" alt="CI"></a>
   <img src="https://img.shields.io/badge/Rust-1.85%2B-DEA584?style=flat-square&amp;logo=rust&amp;logoColor=white" alt="Rust">
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-2EA44F?style=flat-square" alt="Linux and Windows">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square" alt="AGPL-3.0"></a>
 </p>
 
 [简体中文](README.md) ｜ [English](README-en.md)
@@ -243,6 +244,12 @@ Windows core functionality and a real OpenSSH pivot are covered by `windows-late
 - The current authentication model is a per-link password, without multi-user ACLs.
 - Report security issues privately through GitHub Security Advisories; do not open a public issue with sensitive details.
 
+## Project origins
+
+XProxy is an independent Rust implementation. The team wrote its protocol, transport, and control plane. [Venom](https://github.com/Dliv3/Venom) influenced the early structure, and [chisel](https://github.com/jpillora/chisel) informed the transport design. See [NOTICE](NOTICE).
+
 ## License
 
-[MIT](LICENSE)
+XProxy is licensed under the [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`). Third-party components retain their own licenses. The maintainers do not provide commercial support.
+
+Copies previously released under MIT retain their [original license](notices/previous-mit.txt).
