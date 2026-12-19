@@ -238,11 +238,7 @@ Windows core functionality and a real OpenSSH pivot are covered by `windows-late
 ## Security
 
 > [!WARNING]
-> XProxy is only for security research, red/blue-team work, and systems where you have **explicit authorization**. Users must comply with applicable laws and the authorized scope of the target systems. The author accepts no liability for unauthorized use.
-
-- Use a strong password for every link; never use the example password.
-- The current authentication model is a per-link password, without multi-user ACLs.
-- Report security issues privately through GitHub Security Advisories; do not open a public issue with sensitive details.
+> Use this project only for security research, red-team exercises, and testing with **explicit authorization**. You must comply with local laws and the authorized scope of every target. The authors accept no liability for unauthorized use.
 
 ## Project origins
 
